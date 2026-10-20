@@ -2,9 +2,61 @@
 
 [![CI](https://github.com/Muzimi006/sql-query-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Muzimi006/sql-query-platform/actions/workflows/ci.yml)
 
-一个基于 Spring Boot 的在线 SQL 查询与审核平台，提供用户认证、多数据源管理、SQL 安全校验、查询历史与收藏、异步导出、接口限流与操作审计能力。
+> 给**不会写 SQL、也没有写权限**的业务同学一个「带审批的写入口」：查询受保护，**改数据必须走工单，由另一个管理员批准后才能执行**，执行前后自动留存镜像与反向 SQL。
 
-仓库地址：https://github.com/Muzimi006/sql-query-platform
+一句话说它的价值：**把「改线上数据」从『有权限就行』变成『有人同意了才执行，而且改了什么有据可查』。**
+
+## 它解决的三类问题
+
+| 问题 | 怎么解决 | 可验证的东西 |
+|---|---|---|
+| 一条危险 SQL 就能毁掉数据 | **四道防线**：单语句解析 → 语句类型白名单（默认拒绝）→ AST 危险函数与系统库 → 字符串兜底（可执行注释、`INTO OUTFILE`） | 两条**实测发现的绕过**已修并补回归用例：`select sleep/**&#47;(1)` 曾真实执行 **1057ms**、反引号写法曾绕过 `mysql.user` 检查 |
+| 重复提交 / 重复执行 / 迟到结果覆盖 | **同一个思路四处落地**：唯一索引 + 三次条件更新，全部看 `affected` 当裁判，**没有引入分布式锁** | `mq.task.claimed` 认领次数 = 执行次数；`result.writeback.dropped` 暴露被丢弃的迟到写回 |
+| 一个库挂了拖垮整个平台 | **限流 → 并发闸门 → 熔断**，各挡一种压力；熔断**只认连接类异常** | `PoolInitializationException` 曾穿过 `catch` 使熔断永不打开，修复后 **6035ms → 0ms** |
+
+## 项目规模
+
+| 项 | 数 | 项 | 数 |
+|---|---:|---|---:|
+| 自动化用例 | **440**（单元 399 / 集成 41） | 主代码源文件 | 123（23 个包） |
+| 数据表 | 8 | 接口 | 30 |
+| 前端页面 | 8（Vue 3，零 UI 依赖） | 演示数据集 | 3 万单选票订单（`sql/demo/`，可重灌） |
+
+## 目录
+
+- [核心设计](#核心设计) —— 四道防线 / 动态连接池 / 缓存一致性 / 限流原子性 / 凭据加密 / 异步导出 / 多方言 / 审核工单
+- [请求链路](#请求链路) —— 一次查询、一次导出分别经过哪些组件
+- [功能清单](#功能清单) · [技术栈](#技术栈) · [项目结构](#项目结构)
+- [本地运行](#本地运行) · [测试与 CI](#测试与-ci)
+- [索引与 EXPLAIN 实测](#索引与-explain-实测) —— 逐条 EXPLAIN 的结论与未优化项
+- [监控告警](#监控告警) · [主要接口](#主要接口)
+- [已知限制](#已知限制) · [安全说明](#安全说明)
+
+## 30 秒跑起来
+
+```bash
+docker compose up -d          # MySQL + Redis + RabbitMQ
+mysql -u root -p < sql/schema.sql
+export DB_USERNAME=root DB_PASSWORD=123456 \
+       JWT_SECRET=$(openssl rand -base64 32) \
+       AES_KEY=$(openssl rand -base64 24)
+./mvnw spring-boot:run        # 后端 :8080，前端在 frontend/ 下 npm i && npm run dev
+```
+
+> 完整步骤（含迁移脚本、环境变量说明、Docker 方式）见 [本地运行](#本地运行)。
+
+## 如果你是来看代码的（建议阅读顺序）
+
+每个文件的**类注释**都写了「为什么这么做」和踩过的坑，不是只写「做了什么」。
+
+| # | 文件 | 值得看的地方 |
+|---|---|---|
+| 1 | `sql/SqlValidateUtil.java` | 四道防线的顺序，以及**为什么必须有第四层**（可执行注释在 AST 里是干净的）；类注释里有一张实测放行/误杀对照表 |
+| 2 | `service/impl/SqlReviewServiceImpl.java` | 审批只用一条条件更新 + 四眼原则 + **`doSubmit` 为什么故意不加 `@Transactional`**（中间有 EXPLAIN 外部调用） |
+| 3 | `mq/SqlReviewConsumer.java` | 原子认领、写回前校验状态、**两种「失败」为什么要分开**、为什么 `nack` 进死信而不是重投 |
+| 4 | `service/SqlUndoRecorder.java` | 前镜像 `FOR UPDATE`、后镜像必须按主键重查、字面量**转义顺序**的坑、超出上限降级 `SKIPPED` |
+| 5 | `domain/ReviewStatus.java` | 6 个状态 7 条迁移；为什么 `REJECTED` 与 `FAILED` 不能合并、为什么终态不可逆 |
+| 6 | `infra/DbSourceCircuitBreaker.java` | 熔断为什么**只认连接类异常**（否则一个用户写错 SQL 就能把数据源对所有人熔断） |
 
 ---
 
@@ -420,7 +472,22 @@ REDIS_HOST=localhost
 
 ### 初始化数据库
 
-执行 `sql/schema.sql` 中的建库建表语句。
+执行 `sql/schema.sql` 中的建库建表语句：
+
+```bash
+mysql -u root -p < sql/schema.sql
+```
+
+#### 可选：灌一套演示用的业务库（3 万单，可重复执行）
+
+平台自己的库是**元数据库**，不该拿去演示「执行 SQL」。`sql/demo/` 下是一套自带的业务库（文旅票务：12 个场馆 / 3 万单选票订单 / 90 天数据窗口），用来演示四道防线、`EXPLAIN` 对比和完整的写工单链路：
+
+```bash
+mysql -u root -p --default-character-set=utf8mb4 < sql/demo/01-ticketing-schema.sql   # 建库建表（幂等重建）
+mysql -u root -p --default-character-set=utf8mb4 < sql/demo/02-ticketing-seed.sql     # 灌数据（可反复重灌，结果一致）
+```
+
+这两个脚本里**刻意留了两处反差**：`ticket_order.order_status` 不建索引（演示全表扫描），`idx_venue_created` 正好覆盖演示查询（演示 `range` + 覆盖索引）；数据由数字表 + 固定公式生成、时间窗跟 `CURDATE()` 走，所以**每次重灌的行数和金额合计都一样**。
 
 从旧版本升级时，还需要执行迁移脚本（都是幂等的，可重复执行）：
 
