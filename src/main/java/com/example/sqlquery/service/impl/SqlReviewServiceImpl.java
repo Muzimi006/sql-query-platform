@@ -25,6 +25,7 @@ import com.example.sqlquery.service.SqlPermissionService;
 import com.example.sqlquery.service.SqlReviewService;
 import com.example.sqlquery.sql.SqlType;
 import com.example.sqlquery.sql.SqlValidateUtil;
+import com.example.sqlquery.sql.WriteStatementShape;
 import com.example.sqlquery.vo.SqlReviewRequestVO;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.connection.CorrelationData;
@@ -133,6 +134,20 @@ public class SqlReviewServiceImpl implements SqlReviewService {
             // 原样转发"没有权限执行该类型SQL"会让提交 SELECT 的用户一头雾水：
             // 他明明有查询权限，系统却说他没权限。
             throw new BusinessException(explainNotReviewable(e.getActualType()));
+        }
+
+        // ①·五 形态：**只收单表写语句**。
+        //
+        // ⚠️ 这里以前没有这道检查：多表 UPDATE/DELETE 能一路通过白名单，
+        //    照常执行，只在留存阶段记一条 SKIPPED。于是有两句话都不成立 ——
+        //    对外说的「工单只执行单表语句」是假的，用户以为的「有反向 SQL」也是假的。
+        //    现在把「单表」从叙述变成约束：提交时拒。
+        //
+        //    拒绝的理由不是"我们做不了"，而是它同时锁多张表（加锁顺序由优化器定，
+        //    并发工单容易死锁）、生不出正确的反向 SQL、也没有"单表+主键"的可核对边界。
+        if (WriteStatementShape.isMultiTableWrite(dto.getSql())) {
+            throw new BusinessException("工单只支持单表写语句：多表 UPDATE / DELETE 会同时对多张表加锁，"
+                    + "且无法生成反向 SQL。请拆成多条单表语句分别提交");
         }
 
         // ② 影响面。VALIDATION 已经顺带解析出了表名，这里不需要再解析一遍。

@@ -2,6 +2,7 @@ package com.example.sqlquery.service;
 
 import com.example.sqlquery.domain.UndoStatus;
 import com.example.sqlquery.sql.SqlDialect;
+import com.example.sqlquery.sql.WriteStatementShape;
 import com.example.sqlquery.entity.DbSource;
 import com.example.sqlquery.infra.ConnectionManager;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -257,19 +258,7 @@ public class SqlUndoRecorder {
     // SQL 解析
     // ------------------------------------------------------------------
 
-    /**
-     * 这条语句是否动了不止一张表。
-     *
-     * <p>⚠️ JOIN 和 {@code getTables()} 都要看：MySQL 的多表 DELETE 有<b>两种</b>写法
-     * （{@code DELETE t1 FROM t1 JOIN t2 ...} 与 {@code DELETE t1, t2 FROM ...}），
-     * 它们落在不同的字段上，只查一个会漏。
-     */
-    private static boolean hasMultipleTables(List<?> joins, List<?> tables) {
-        if (joins != null && !joins.isEmpty()) {
-            return true;
-        }
-        return tables != null && tables.size() > 1;
-    }
+
 
     /**
      * 把 SQL 解析成「可留存」的形态；不是单表 UPDATE/DELETE 时返回 {@code null}。
@@ -279,6 +268,17 @@ public class SqlUndoRecorder {
      */
     ParsedWrite parseWritable(String sql) {
         try {
+            // ⭐ 判据只有一处：{@link WriteStatementShape}。
+            //
+            // 这里原来是自己写的一份 —— 而它是**错的**：
+            // `UPDATE a JOIN b ON ...` 在 JSqlParser 4.9 里落在 startJoins 上、**只有一个元素**，
+            // 用 `size() > 1` 判不出来，于是多表 UPDATE 被当成单表去取像、
+            // 生成一条只覆盖其中一张表的"反向 SQL"。
+            // 两处各写一份判据，迟早会分叉；现在统一。
+            if (WriteStatementShape.isMultiTableWrite(sql)) {
+                log.debug("多表写语句，跳过留存");
+                return null;
+            }
             // ⚠️ 用 Object 接，不引 net.sf.jsqlparser.statement.Statement ——
             // 它和 java.sql.Statement **同名**，两个 single-type-import 会直接编译不过。
             // 这里只需要 instanceof 判断，用不上那个类型。
@@ -288,12 +288,7 @@ public class SqlUndoRecorder {
             boolean delete;
 
             if (statement instanceof Update update) {
-                // ⚠️ 多表 UPDATE（UPDATE t1 JOIN t2 SET ...）里的列可能来自另一张表，
-                //    拿单张表去取像会取到错的（或者根本取不到）行
-                if (hasMultipleTables(update.getJoins(), update.getStartJoins())) {
-                    log.debug("多表 UPDATE，跳过留存");
-                    return null;
-                }
+                // 多表 UPDATE 已在方法开头统一挡掉了（见 WriteStatementShape）
                 table = update.getTable();
                 whereSql = update.getWhere() == null ? null : update.getWhere().toString();
                 delete = false;
@@ -301,11 +296,7 @@ public class SqlUndoRecorder {
                 // ⚠️ 这里踩过一次：{@code DELETE t1 FROM t1 JOIN t2 ...} 的 getTable()
                 //    **不是 null**，它返回 t1 —— 也就是说"多表 DELETE"骗过了"table == null"
                 //    这个判据，会被当成单表 DELETE 处理，然后生成一条**语义错误的反向 SQL**。
-                //    正确的判据是看 join 和 getTables()。
-                if (hasMultipleTables(del.getJoins(), del.getTables())) {
-                    log.debug("多表 DELETE，跳过留存");
-                    return null;
-                }
+                //    现在统一由 WriteStatementShape 在方法开头挡掉。
                 table = del.getTable();
                 if (table == null) {
                     return null;

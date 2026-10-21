@@ -55,7 +55,7 @@ class OpenApiContractIntegrationTest {
      * {@code D:\sql查询项目学习\学习-按板块\11-接口清单与契约.md} 都要一起改。</b>
      * 测试变红不是目的，它是提醒你"还有一个地方需要同步"。
      */
-    private static final int EXPECTED_OPERATIONS = 30;
+    private static final int EXPECTED_OPERATIONS = 36;
 
     /**
      * 🔒 仅 ADMIN 的三个接口。
@@ -68,7 +68,11 @@ class OpenApiContractIntegrationTest {
     private static final List<String> ADMIN_ONLY_OPERATIONS = List.of(
             "GET /api/sql-review/pending",
             "POST /api/sql-review/{id}/approve",
-            "POST /api/sql-review/{id}/reject");
+            "POST /api/sql-review/{id}/reject",
+            // 批次工单同样是"只有 ADMIN 能批"，而且一次批 N 条
+            "GET /api/sql-review/batch/pending",
+            "POST /api/sql-review/batch/{id}/approve",
+            "POST /api/sql-review/batch/{id}/reject");
 
     /** 全项目仅有的三个不需要 token 的接口。 */
     private static final List<String> PUBLIC_OPERATIONS = List.of(

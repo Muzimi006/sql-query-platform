@@ -79,7 +79,11 @@ public class DlqDepthMonitor {
     /** 要盯的死信队列。 */
     private static final List<String> WATCHED_QUEUES = List.of(
             RabbitConfig.EXPORT_DLQ,
-            RabbitConfig.REVIEW_DLQ);
+            RabbitConfig.REVIEW_DLQ,
+            // 批次工单的死信必须单独盯：它的处置方式又不一样 ——
+            // 单条工单进死信时"这一条结果未知"，批次进死信时"这一批可能前几条已生效"，
+            // 两者要看的字段都不同（一个看工单，一个要翻子项）。
+            RabbitConfig.REVIEW_BATCH_DLQ);
 
     private final RabbitTemplate rabbitTemplate;
 

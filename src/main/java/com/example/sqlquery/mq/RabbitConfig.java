@@ -239,4 +239,50 @@ public class RabbitConfig {
                 .to(reviewDeadLetterExchange)
                 .with(REVIEW_QUEUE);
     }
+
+    // ------------------------------------------------------------------
+    // 批次工单执行队列
+    //
+    // 为什么不复用 review.queue：消费语义不同。
+    // 单条工单的执行是"一条语句一个事务"，批次是"一条语句一个事务、按顺序 N 条"——
+    // 一个批次的消息体是**一个** batchId，但它触发的执行动作有 N 个。
+    // 混在一个队列里，prefetch=1 就只能理解为"一次只处理一个批次"，
+    // 而真实约束是"一次只允许一个批次在跑"——这两件事正好一致，
+    // 但把队列分开之后，运维能分别看到两条链路的深度和死信，
+    // 出问题时不用猜"积压的是导出、单条工单，还是批次"。
+    // ------------------------------------------------------------------
+
+    public static final String REVIEW_BATCH_QUEUE = "review.batch.queue";
+
+    public static final String REVIEW_BATCH_DLX = "review.batch.dlx";
+
+    public static final String REVIEW_BATCH_DLQ = "review.batch.dlq";
+
+    @Bean
+    public Queue reviewBatchQueue() {
+        return QueueBuilder.durable(REVIEW_BATCH_QUEUE)
+                .withArgument("x-max-length", queueMaxLength)
+                .withArgument("x-overflow", queueOverflow)
+                .deadLetterExchange(REVIEW_BATCH_DLX)
+                .deadLetterRoutingKey(REVIEW_BATCH_QUEUE)
+                .build();
+    }
+
+    @Bean
+    public DirectExchange reviewBatchDeadLetterExchange() {
+        return new DirectExchange(REVIEW_BATCH_DLX, true, false);
+    }
+
+    @Bean
+    public Queue reviewBatchDeadLetterQueue() {
+        return QueueBuilder.durable(REVIEW_BATCH_DLQ).build();
+    }
+
+    @Bean
+    public Binding reviewBatchDeadLetterBinding(Queue reviewBatchDeadLetterQueue,
+                                                DirectExchange reviewBatchDeadLetterExchange) {
+        return BindingBuilder.bind(reviewBatchDeadLetterQueue)
+                .to(reviewBatchDeadLetterExchange)
+                .with(REVIEW_BATCH_QUEUE);
+    }
 }

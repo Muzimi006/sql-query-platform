@@ -485,6 +485,41 @@ review:
   rate-limit:
     max-requests: 20
     window-seconds: 60
+  # ── 批次工单：一次提交 N 条语句、一次审批、逐条执行 ──────────────
+  #
+  # 它补的是「一张工单只能一条语句」带来的可用性缺口 —— 一次跨表订正
+  # 过去要拆成 N 张工单、批 N 次。但放宽的只有「一次审批」这一层：
+  # 每条语句仍然单独过四道防线、单独一个事务、单独取前镜像。
+  batch:
+    # 一批最多几条。上限不是拍脑袋：每条提交时都要对业务库跑一次 EXPLAIN（最长 10 秒），
+    # 20 条意味着最坏 200 秒的提交耗时；再多就该走离线脚本 + DBA 复核，而不是一个 HTTP 请求背着跑几分钟。
+    max-items: 20
+
+    # 批次提交的限流。比单条工单的 20 次/分钟严得多：
+    # 一个批次的代价是 N 次跨库 EXPLAIN，5 次/分钟 × 20 条 = 100 次/分钟，与单条链路量级相当。
+    rate-limit:
+      max-requests: 5
+      window-seconds: 60
+
+    # 批准之后多久还没被执行，就重新投递一次（与单条工单同频）。
+    stuck-approved-minutes: 10
+
+    # 重投最多持续多久，超过就放弃并标记失败。
+    # ⚠️ 放弃计时用的是 reviewedAt（审批那一刻），**不是** updatedAt ——
+    #    重投会刷新 updatedAt，用它当计时器，放弃条件永远不成立。
+    stuck-approved-max-hours: 24
+
+    # EXECUTING 停留超过这个时长就认定执行中断。
+    # ⚠️ 它必须大于**最坏执行耗时** = max-items × review.query-timeout-seconds = 20 × 120 = 40 分钟。
+    #    取 60 分钟留 20 分钟余量。这两个值的关系由 SqlReviewBatchRecoveryJob 启动时校验并 WARN。
+    stuck-executing-minutes: 60
+
+    recovery-cron: "0 */5 * * * ?"
+
+    # 补偿重投时最多等多久拿 Broker 的投递确认（毫秒）。
+    # ⚠️ 必须等：队列满时 Broker 是**异步否定确认**，convertAndSend 照样平静返回。
+    recovery-publish-confirm-timeout-ms: 5000
+
 jwt:
   
   secret: ${JWT_SECRET}

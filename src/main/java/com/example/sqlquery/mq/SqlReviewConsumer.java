@@ -17,6 +17,8 @@ import com.example.sqlquery.service.SqlPermissionService;
 import com.example.sqlquery.infra.ConnectionManager;
 import com.example.sqlquery.sql.SqlType;
 import com.example.sqlquery.sql.SqlValidateUtil;
+import com.example.sqlquery.sql.WriteStatementShape;
+import com.example.sqlquery.infra.DeadlockDetector;
 import com.rabbitmq.client.Channel;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
@@ -232,6 +234,14 @@ public class SqlReviewConsumer {
                 throw new BusinessException("工单只执行写语句，这条是查询语句，请到查询页执行");
             }
 
+            // 执行侧**再**判一次形态：提交侧的检查守住的是新提交，
+            // 而 sql_text 是库里的一列 —— 存量数据、人工订正、以后的运维工具都可能绕过提交。
+            // 提交侧防手滑，执行侧防"这一行到底是什么"。
+            if (WriteStatementShape.isMultiTableWrite(request.getSqlText())) {
+                throw new BusinessException("工单只执行单表写语句：多表 UPDATE / DELETE 会同时对多张表加锁，"
+                        + "且无法生成反向 SQL。请拆成多条单表语句分别提交");
+            }
+
             // ⭐ 带留存的执行：执行前后各取一次行镜像，并生成反向 SQL。
             //    取像与写入在**同一个事务**里（见 SqlUndoRecorder），
             //    所以「改了但没留痕」和「留了痕但没改」都不会发生。
@@ -249,9 +259,15 @@ public class SqlReviewConsumer {
                     reviewId, validation.sqlType(), result.affectedRows(),
                     result.capture().status());
         } catch (Exception e) {
+            // 死锁要单独说一句：它是**整条语句被回滚**，一条数据都没改，
+            // 所以用户不需要去核对数据，直接重新提交即可。
+            // 但这里仍然**不自动重试** —— 我们只证明了"这一条被回滚"，
+            // 证明不了"重跑一次业务语义还对"（写语句不幂等）。
             String why = executed
                     ? "本次写语句已生效，但结果未能写回工单，请先核对数据："
-                    : "本次未执行任何语句（已回滚）：";
+                    : DeadlockDetector.isDeadlock(e)
+                            ? "本语句因数据库死锁被回滚，未改动任何数据，可直接重新提交："
+                            : "本次未执行任何语句（已回滚）：";
             log.error("工单执行失败。reviewId={}, executed={}", reviewId, executed, e);
 
             if (!executed) {
