@@ -291,18 +291,33 @@ public class DbSourceServiceImpl extends ServiceImpl<DbSourceMapper, DbSource> i
         String cacheKey = buildCacheKey(id);
 
         DbSource cached = readCacheOrThrow(cacheKey);
-        if (cached != null) {
+        if (ownedBy(cached, userId)) {
             return cached;
         }
 
         synchronized (localLocks[Math.floorMod(cacheKey.hashCode(), LOCK_STRIPES)]) {
             // 双重检查：等锁的这段时间里，拿到锁的那个线程很可能已经把缓存建好了
             DbSource rebuiltWhileWaiting = readCacheOrThrow(cacheKey);
-            if (rebuiltWhileWaiting != null) {
+            if (ownedBy(rebuiltWhileWaiting, userId)) {
                 return rebuiltWhileWaiting;
             }
             return loadAndCache(userId, id, cacheKey);
         }
+    }
+
+    /**
+     * 命中缓存之后<b>仍然要校验归属</b>。
+     *
+     * <p>⚠️ 这里以前只判断 {@code cached != null}，而归属校验只写在"回源"那条路径上 ——
+     * 可缓存里存的是一整行 {@link DbSource}（含 {@code userId} 与 {@code passwordEncrypted}）：
+     * 只要原主人用过一次、缓存是热的，<b>另一个用户拿这个 id 请求就能命中缓存，
+     * 拿着别人的连接凭据去执行 SQL</b>。
+     *
+     * <p>根因是一句话：<b>缓存不是鉴权层</b>。它只该省掉一次数据库查询，
+     * 任何"命中即放行"的写法都等于把缓存当成了权限。
+     */
+    private static boolean ownedBy(DbSource cached, Long userId) {
+        return cached != null && cached.getUserId() != null && cached.getUserId().equals(userId);
     }
 
     @Override
@@ -340,9 +355,16 @@ public class DbSourceServiceImpl extends ServiceImpl<DbSourceMapper, DbSource> i
 
         try {
             DbSource dbSource = getById(id);
-            if (dbSource == null || !dbSource.getUserId().equals(userId)) {
+            if (dbSource == null) {
                 // 缓存在这里也走统一入口写，保证"读、写、删"三处 key 一致
                 setCacheQuietly(cacheKey, NULL_SENTINEL, NULL_SENTINEL_TTL);
+                throw new BusinessException("数据源不存在");
+            }
+            if (!dbSource.getUserId().equals(userId)) {
+                // ⚠️ 归属不符时**绝不能**写空值哨兵：这个 id 是真实存在的，
+                //    写进去会让真正的主人在 5 分钟内也查到「数据源不存在」——
+                //    等于任何人都能凭一个 id 让别人的数据源暂时不可用。
+                //    对外统一回「不存在」而不回「无权访问」：后者等于告诉对方 id 是真的。
                 throw new BusinessException("数据源不存在");
             }
 

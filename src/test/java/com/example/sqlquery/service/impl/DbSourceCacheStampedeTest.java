@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * 缓存击穿的回归测试 —— <b>它证明的是"根除"，不是"降低概率"</b>。
@@ -181,6 +182,46 @@ class DbSourceCacheStampedeTest {
 
         assertEquals(3, messages.size(), "三次都应该被拒绝");
         assertEquals(1, messages.stream().distinct().count(), "拒绝原因必须一致");
-        Mockito.verify(service, Mockito.times(1)).getById(SOURCE_ID);
+        // ⚠️ 期望值从「只回源 1 次」改成「3 次都回源」：
+        //    给非主人写空值哨兵会让**真正的主人**在 5 分钟内也查到「不存在」，
+        //    等于任何人凭一个 id 就能让别人的数据源暂时不可用 —— 那个代价比多查几次主键大得多。
+        //    攻击面由查询链路的限流（60 次/分钟）兜住。
+        Mockito.verify(service, Mockito.times(3)).getById(SOURCE_ID);
+    }
+
+    // ==================================================================
+    // 下面两条守的是「缓存不能被当成鉴权层」
+    // ==================================================================
+
+    @Test
+    @DisplayName("缓存命中也要校验归属：别人拿这个 id 不能直接拿到缓存里的那一行")
+    void cacheHitMustStillCheckOwner() throws Exception {
+        DbSource otherUsers = existingSource();
+        otherUsers.setUserId(999L);
+        // 模拟"原主人已经把这个 id 读热了"：缓存里躺着的正是别人的整行（含密码密文）
+        redisStore.put(DbSourceCacheInvalidator.cacheKey(SOURCE_ID),
+                objectMapper.writeValueAsString(otherUsers));
+        // 数据库层面它也确实是别人的
+        Mockito.doReturn(otherUsers).when(service).getById(SOURCE_ID);
+
+        BusinessException e = assertThrows(BusinessException.class,
+                () -> service.getByIdAndUserId(USER_ID, SOURCE_ID));
+
+        // 对外只能是「不存在」，不能回显「它存在但不是你的」
+        assertEquals("数据源不存在", e.getMessage());
+    }
+
+    @Test
+    @DisplayName("归属不符不能写空值哨兵：否则任何人凭一个 id 就能让主人 5 分钟用不了")
+    void outsiderLookupMustNotPoisonOwnerCache() {
+        Mockito.doReturn(existingSource()).when(service).getById(SOURCE_ID);
+
+        // 入侵者（999）先查一次，此时缓存是冷的
+        assertThrows(BusinessException.class, () -> service.getByIdAndUserId(999L, SOURCE_ID));
+
+        // 关键断言：主人紧接着必须能正常拿到 —— 缓存里不能留下哨兵
+        DbSource mine = service.getByIdAndUserId(USER_ID, SOURCE_ID);
+        assertEquals(SOURCE_ID, mine.getId());
+        assertEquals(USER_ID, mine.getUserId());
     }
 }
