@@ -10,6 +10,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.TimeUnit;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -197,6 +199,13 @@ class SqlPlatformMetricsTest {
         assertEquals(0.0, gaugeValue("datasource.pool.connections.active", "9"));
     }
 
+    /** 按 {@code scope} 标签读一条 Gauge（闸门那两条指标用的是 scope 而不是 dataSourceId）。 */
+    private double scopeGauge(String name, String scope) {
+        Gauge gauge = registry.find(name).tag("scope", scope).gauge();
+        assertNotNull(gauge, "指标没注册上：" + name);
+        return gauge.value();
+    }
+
     private double gaugeValue(String name, String dataSourceId) {
         Gauge gauge = registry.find(name).tag("dataSourceId", dataSourceId).gauge();
         assertNotNull(gauge, "指标没注册上：" + name);
@@ -277,6 +286,120 @@ class SqlPlatformMetricsTest {
                 .tag("link", SqlPlatformMetrics.LINK_REVIEW).tag("outcome", "failed").counter(),
                 "工单只成功过一次，不该出现 failed 标签");
     }
+    @Test
+    @DisplayName("⭐ 分段耗时按 stage 分标签：把「哪一段慢」从一条总耗时里拆出来")
+    void queryStageDurationShouldBeTaggedByStage() {
+        // 只有一条 query.duration 的话，P99 变高只能说明「整个查询慢了」，
+        // 而慢在闸门排队、慢在拿连接、慢在数据库执行，三种情况要动的东西完全不同
+        // （调闸门阈值 / 加池子 / 优化 SQL）。拆开之后看板才能直接指出是哪一段。
+        metrics.recordQueryStage(SqlPlatformMetrics.STAGE_GATE, 3_000L);
+        metrics.recordQueryStage(SqlPlatformMetrics.STAGE_VALIDATE, 12_000L);
+        metrics.recordQueryStage(SqlPlatformMetrics.STAGE_EXECUTE, 250_000_000L);
+
+        Timer gate = registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION)
+                .tag("stage", SqlPlatformMetrics.STAGE_GATE).timer();
+        Timer validate = registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION)
+                .tag("stage", SqlPlatformMetrics.STAGE_VALIDATE).timer();
+        Timer execute = registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION)
+                .tag("stage", SqlPlatformMetrics.STAGE_EXECUTE).timer();
+
+        assertNotNull(gate, "闸门段的计时器没注册");
+        assertNotNull(validate, "校验段的计时器没注册");
+        assertNotNull(execute, "执行段的计时器没注册");
+        assertEquals(1, gate.count());
+        assertEquals(1, validate.count());
+        assertEquals(1, execute.count());
+
+        // 入参是纳秒：微秒级的两段一旦按毫秒记就全被压成 0，
+        // 这里必须看到 3000ns / 12000ns 真实落了进去，而不是 0
+        assertEquals(3_000L, gate.totalTime(TimeUnit.NANOSECONDS),
+                "闸门段只花了 3 微秒，按毫秒记会被压成 0 —— 这段耗时必须按纳秒记");
+        assertEquals(12_000L, validate.totalTime(TimeUnit.NANOSECONDS));
+        assertEquals(250_000_000L, execute.totalTime(TimeUnit.NANOSECONDS));
+    }
+
+    @Test
+    @DisplayName("⭐ 六个 stage 各是一条独立时序，且不存在的 stage 不该凭空出现")
+    void sixStagesShouldProduceSixIndependentTimeseries() {
+        for (String stage : new String[]{
+                SqlPlatformMetrics.STAGE_GATE, SqlPlatformMetrics.STAGE_METADATA,
+                SqlPlatformMetrics.STAGE_VALIDATE, SqlPlatformMetrics.STAGE_CONNECTION,
+                SqlPlatformMetrics.STAGE_EXECUTE, SqlPlatformMetrics.STAGE_ASSEMBLE}) {
+            metrics.recordQueryStage(stage, 1_000L);
+        }
+
+        // stage 是固定枚举值而不是 userId/dataSourceId 这类变量，
+        // 所以时间线条数恒定为 6 —— 这是这段埋点可以放心开在高频路径上的前提
+        assertEquals(6, registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION).timers().size(),
+                "六个阶段必须正好六条时序，多一条就意味着有变量被拼进了标签");
+        assertNull(registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION)
+                        .tag("stage", "nl2sql").timer(),
+                "没有走过的阶段不该凭空出现一条时间线");
+    }
+
+    @Test
+    @DisplayName("分段耗时吞掉负值：nanoTime 相减在多次调用之间理论上可能为负，不能把它记进时间线")
+    void negativeStageCostShouldBeClampedToZero() {
+        // System.nanoTime() 的绝对值无意义、且不保证单调（允许回退），
+        // 两个采样点相减出现负数是个位数概率的事件。
+        // 直接 record(负数) 会让那一条时序的最小值变成负的，P50/P99 跟着失真。
+        metrics.recordQueryStage(SqlPlatformMetrics.STAGE_GATE, -5_000L);
+
+        Timer gate = registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION)
+                .tag("stage", SqlPlatformMetrics.STAGE_GATE).timer();
+        assertNotNull(gate);
+        assertEquals(0L, gate.totalTime(TimeUnit.NANOSECONDS));
+        assertEquals(1, gate.count(), "负值要被夹成 0 记一次，而不是被丢掉（丢一次分母就少一个）");
+    }
+
+    @Test
+    @DisplayName("⭐ 在途数 Gauge 读的是「上限 − 剩余许可」，两张表的 scope 分开")
+    void guardInflightShouldReflectHeldPermits() {
+        java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.Semaphore> userGates =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.Semaphore> dataSourceGates =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        metrics.registerConcurrencyGateGauges(dataSourceGates, userGates, 5, 3);
+
+        // 还没有人进来：表是空的，在途数必须是 0（而不是 null / 缺失）
+        assertEquals(0.0, scopeGauge(SqlPlatformMetrics.GUARD_INFLIGHT, "user"));
+
+        // 用户 1 拿去 2 个许可（上限 3）、用户 2 拿走 1 个 → 全局在途 3
+        userGates.put(1L, new java.util.concurrent.Semaphore(3, true));
+        userGates.put(2L, new java.util.concurrent.Semaphore(3, true));
+        assertTrue(userGates.get(1L).tryAcquire(2));
+        assertTrue(userGates.get(2L).tryAcquire());
+
+        assertEquals(3.0, scopeGauge(SqlPlatformMetrics.GUARD_INFLIGHT, "user"),
+                "user 这个 scope 是所有用户之和：2 + 1 = 3");
+
+        // 数据源那一层独立统计，不受用户层影响
+        dataSourceGates.put(7L, new java.util.concurrent.Semaphore(5, true));
+        assertTrue(dataSourceGates.get(7L).tryAcquire());
+        assertEquals(1.0, scopeGauge(SqlPlatformMetrics.GUARD_INFLIGHT, "data-source"));
+        assertEquals(3.0, scopeGauge(SqlPlatformMetrics.GUARD_INFLIGHT, "user"),
+                "两张表各算各的，不能串");
+
+        // 释放之后要跟着降回去：Gauge 存的是引用，不是抓取时的快照
+        userGates.get(1L).release(2);
+        assertEquals(1.0, scopeGauge(SqlPlatformMetrics.GUARD_INFLIGHT, "user"));
+    }
+
+    @Test
+    @DisplayName("上限被调小（重启改配置）时在途数不能变成负数")
+    void guardInflightShouldNotGoNegative() {
+        java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.Semaphore> userGates =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        // 闸门还是按旧的、更大的上限建的（3）；新配置的上限是 1
+        userGates.put(1L, new java.util.concurrent.Semaphore(3, true));
+        metrics.registerConcurrencyGateGauges(new java.util.concurrent.ConcurrentHashMap<>(),
+                userGates, 5, 1);
+
+        // 剩余 3、上限 1 → 直接相减是 -2。负的在途数会让看板算出负的占用率，
+        // 比缺这条指标更容易误导人，所以夹到 0。
+        assertEquals(0.0, scopeGauge(SqlPlatformMetrics.GUARD_INFLIGHT, "user"));
+    }
+
     private HikariDataSource newPool(int active, int idle, int total, int waiting) {
         HikariPoolMXBean bean = org.mockito.Mockito.mock(HikariPoolMXBean.class);
         org.mockito.Mockito.when(bean.getActiveConnections()).thenReturn(active);

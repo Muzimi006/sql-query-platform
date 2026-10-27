@@ -14,6 +14,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.ToDoubleFunction;
 
@@ -50,6 +52,78 @@ public class SqlPlatformMetrics {
     /** 用户 SQL 的执行耗时，按结果分标签。 */
     public static final String QUERY_DURATION = "sql.query.duration";
 
+    /**
+     * 查询链路的<b>分段</b>耗时，按 {@code stage} 分标签。
+     *
+     * <h2>它补的是什么</h2>
+     *
+     * <p>{@link #QUERY_DURATION} 只回答「一次查询一共花了多久」。但在容量规划里真正要回答的是
+     * <b>「时间花在哪一段」</b>：是排在闸门口、等连接池、还是数据库真的慢？
+     * 这三者的处置完全不同 —— 加并发额度 / 扩池子 / 优化 SQL。
+     *
+     * <p>有了分段数据才能用 <b>Little 定律</b>做容量推导：{@code 并发 = 到达率 × 停留时间}。
+     * 比如「每数据源只有 5 个连接、单次平均 40ms」⇒ 理论上限 {@code 5 / 0.04 = 125 QPS}，
+     * 这个数与实测的 87.5~570 QPS 对不对得上，取决于时间究竟停在哪个 stage。
+     *
+     * <h2>为什么用「一个指标 + stage 标签」而不是六个指标名</h2>
+     *
+     * <p>stage 取值是<b>固定的 6 个</b>（见下面 {@code STAGE_*} 常量），基数固定 = 不会随数据源/用户增长，
+     * 所以标签是安全的（这与下方 {@code CIRCUIT_*} 一处「刻意不带 dataSourceId」的取舍同一个道理）。
+     * 一个指标名还带来一个好处：一条 PromQL 就能画出各段占比，六个名字得拼六次。
+     *
+     * <p>⚠️ 单位是<b>纳秒</b>：闸门和校验是微秒级的，按毫秒记会把它们全压成 0，
+     * 那样指标看着"一切正常"，其实什么都没测出来。
+     *
+     * <h2>口径：这六段和 {@link #QUERY_DURATION} 是什么关系（<b>不要相加</b>）</h2>
+     *
+     * <p>{@code sql.query.duration} 的计时窗口只覆盖 {@code doExecute()}，也就是：
+     * <pre>
+     *   sql.query.duration ≈ connection + execute + assemble
+     *                         + 建语句/设超时 + 三个 close（连接归还）
+     * </pre>
+     * <p>而 <b>gate / metadata / validate 三段在这条总时长之外</b>（它们在取到连接之前就结束了）。
+     * 所以「六段之和」既不等于 {@code sql.query.duration}，也不等于请求总时长。
+     * 拿两个指标相加会得到两倍左右的总时间 —— 这是这套埋点最容易踩的坑，
+     * 因此在代码里把口径写死，而不是留给做看板的人去猜。
+     *
+     * <h2>口径：count 是「进入次数漏斗」，不是「成功次数」</h2>
+     *
+     * <p>每一段都在 {@code finally} 里落笔，所以<b>只要走到这一段就一定有一条样本</b>，
+     * 哪怕它是抛异常出去的。好处是失败请求不会被丢掉（幸存者偏差）：
+     * 一次取连接超时 10 秒的请求，会留下 {@code connection} 段 10 秒的样本、
+     * 而 {@code execute} / {@code assemble} 段<b>没有</b>样本 —— 失败点直接可以从
+     * 「哪一段开始没有样本」读出来，不需要再加 {@code outcome} 标签。
+     *
+     * <p>由此带来两个正常现象，别当 bug 查：
+     * <ol>
+     *   <li>请求逐段递减：被闸门拒掉的只有 {@code gate} 一条，被校验拦下的到 {@code validate} 为止；</li>
+     *   <li>写语句（INSERT/UPDATE/DELETE）<b>没有结果集</b>，所以
+     *       {@code assemble} 的 count 天然小于 {@code execute} 的 count。</li>
+     * </ol>
+     *
+     * <p>⚠️ {@code publishPercentiles} 是<b>客户端</b>分位数（Micrometer 默认 2 分钟衰减窗、
+     * 每实例各算各的）：①看板上看到的是「最近约 2 分钟」而不是整轮压测；
+     * ②多实例部署时<b>不能</b>对它们做 {@code avg by (stage)} 之类的聚合。
+     * 要跨实例聚合得改 {@code publishPercentileHistogram()}。
+     */
+    public static final String QUERY_STAGE_DURATION = "sql.query.stage.duration";
+
+    // 段名的取值规则：小写单词，多词用连字符；一个词一个中文名，见各自注释。
+    // 它是标签值，所以必须固定 —— 拼进 userId / dataSourceId 就是高基数时间线。
+
+    /** 分段计时的段名：并发闸门获取（非阻塞，含将来的排队式背压）。 */
+    public static final String STAGE_GATE = "gate";
+    /** 分段计时的段名：取数据源元数据（Redis 缓存 / 平台库）。 */
+    public static final String STAGE_METADATA = "metadata";
+    /** 分段计时的段名：四道防线校验。 */
+    public static final String STAGE_VALIDATE = "validate";
+    /** 分段计时的段名：从连接池取连接（真正会阻塞的地方）。 */
+    public static final String STAGE_CONNECTION = "connection";
+    /** 分段计时的段名：库里执行语句（不含取结果）。 */
+    public static final String STAGE_EXECUTE = "execute";
+    /** 分段计时的段名：遍历结果集并组装成 List&lt;Map&gt;。 */
+    public static final String STAGE_ASSEMBLE = "assemble";
+
     /** 结果被截断的次数（超过单次返回上限）。 */
     public static final String QUERY_TRUNCATED = "sql.query.truncated";
 
@@ -73,6 +147,29 @@ public class SqlPlatformMetrics {
 
     /** 并发闸门表的当前大小（数据源 / 用户两张）。用来看清理逻辑有没有失效。 */
     public static final String GUARD_GATES = "query.guard.gates";
+
+    /**
+     * <b>此刻</b>正持有许可、正在执行的查询数（按 数据源 / 用户 两张闸门分别统计）。
+     *
+     * <p>这是 Little 定律里的 <b>L</b>：{@code L = λ × W}。{@link #QUERY_STAGE_DURATION} 量的是
+     * <b>W</b>（每段停留多久），这里量的是<b>同时在跑的请求有几个</b>。缺了它，
+     * 「把闸门从 3 放大到 1000，QPS 从 87.5 涨到 570」这个现象只能靠推断，
+     * 有了它就能直接看见「并发数到顶了没有」。
+     *
+     * <p>与 {@link #GUARD_GATES} 的区别是<b>名字最像、含义完全不同</b>：那个是
+     * 「表里有多少个闸门对象」（内存泄漏信号），这个是「一共占掉了多少许可」（容量信号）。
+     *
+     * <p>怎么用它定位瓶颈（与 {@code datasource.pool.connections.*} 并排看）：
+     * <ul>
+     *   <li>{@code inflight ≈ 上限} 且 {@code connections.waiting == 0} → 闸门在挡，放开闸门才有效；</li>
+     *   <li>{@code inflight < 上限} 且 {@code connections.waiting > 0} → 闸门不是瓶颈，池子不够；</li>
+     *   <li>两个都不高但 QPS 上不去 → 看 {@code sql.query.stage.duration} 哪一段在涨。</li>
+     * </ul>
+     *
+     * <p>⚠️ {@code scope=user} 是<b>所有用户之和</b>（每人的上限是 3）：它回答「平台此刻总共有几个
+     * 查询在跑」，不回答「单个人到顶了没有」。要判断单个用户能否并发，看 {@code sql.query.rejected}。
+     */
+    public static final String GUARD_INFLIGHT = "query.guard.inflight";
 
     /** 被熔断器直接拒绝的次数（没去尝试连接）。 */
     public static final String CIRCUIT_REJECTED = "datasource.circuit.rejected";
@@ -130,6 +227,7 @@ public class SqlPlatformMetrics {
     private static final String TAG_OUTCOME = "outcome";
     private static final String TAG_DATA_SOURCE = "dataSourceId";
     private static final String TAG_LINK = "link";
+    private static final String TAG_STAGE = "stage";
 
     private static final String OUTCOME_SUCCESS = "success";
     private static final String OUTCOME_FAILED = "failed";
@@ -149,6 +247,9 @@ public class SqlPlatformMetrics {
      * 数据源可以被反复增删，不注销就是一个随操作次数增长的内存与指标基数泄漏。
      */
     private final Map<Long, List<Gauge>> poolGauges = new ConcurrentHashMap<>();
+
+    /** 六段计时器，按 stage 缓存。见 {@link #recordQueryStage} 里为什么懒创建 + 缓存。 */
+    private final Map<String, Timer> stageTimers = new ConcurrentHashMap<>();
 
     public SqlPlatformMetrics(MeterRegistry registry) {
         this.registry = registry;
@@ -188,6 +289,36 @@ public class SqlPlatformMetrics {
 
     public void recordQueryFailure(long costMs) {
         recordQuery(OUTCOME_FAILED, costMs);
+    }
+
+    /**
+     * 记录查询链路<b>某一段</b>的耗时。
+     *
+     * <p>⚠️ 入参是<b>纳秒</b>，不是毫秒：闸门和校验是微秒级的，
+     * 按毫秒记会把它们全压成 0 —— 指标看着"一切正常"，其实什么都没测出来。
+     *
+     * <p>⚠️ {@code stage} 只能传本类里的 {@code STAGE_*} 常量。
+     * 拼进 userId / dataSourceId 之类变量会变成高基数时间线（同 {@code CIRCUIT_*} 处的取舍）。
+     *
+     * @param stage 固定取 {@link #STAGE_GATE} / {@link #STAGE_METADATA} / {@link #STAGE_VALIDATE}
+     *              / {@link #STAGE_CONNECTION} / {@link #STAGE_EXECUTE} / {@link #STAGE_ASSEMBLE}
+     * @param costNanos 该段耗时（纳秒）
+     */
+    public void recordQueryStage(String stage, long costNanos) {
+        // 缓存 Timer 而不是每次 builder(...).register(...)：
+        // 后者每次调用都要构造一次 Meter.Id（装标签、算 hash、过 MeterFilter 链）并分配一个 Duration。
+        // 这六段都在查询热路径上，一次查询六次 Id 构造是白给的开销；
+        // computeIfAbsent 之后热路径只剩一次 ConcurrentHashMap.get + 一次 record。
+        //
+        // 这里<b>故意保持懒创建</b>（而不是构造器里预建 6 个）：没走到的段在注册表里
+        // 就不该存在 —— 这样测试能直接用「这条时序存不存在」断言埋点位置，
+        // 而预建的话没走到的段会变成 count=0，两种错（没埋点 / 埋错位置）就分不开了。
+        stageTimers.computeIfAbsent(stage, key -> Timer.builder(QUERY_STAGE_DURATION)
+                        .description("查询链路分段耗时")
+                        .tag(TAG_STAGE, key)
+                        .publishPercentiles(0.5, 0.95, 0.99)
+                        .register(registry))
+                .record(Math.max(costNanos, 0), TimeUnit.NANOSECONDS);
     }
 
     public void recordQueryTruncated() {
@@ -650,14 +781,26 @@ public class SqlPlatformMetrics {
     }
 
     /**
-     * 把并发闸门表的大小注册成 Gauge。
+     * 把并发闸门的两组读数注册成 Gauge：<b>表大小</b>（{@link #GUARD_GATES}）与
+     * <b>在途数</b>（{@link #GUARD_INFLIGHT}）。
      *
-     * <p>为什么要暴露一个"内部数据结构有多大"这种指标：
-     * {@code QueryConcurrencyGuard} 有一个<b>已知的清理竞态</b>（见它的类注释）——
-     * 万一清理失效、表一直涨，那是一个缓慢的内存泄漏，<b>不会有任何报错</b>。
-     * 有这个 Gauge，"表在涨"就是一条看得见的曲线，而不是等到 OOM 才知道。
+     * <p>为什么表大小也要暴露：{@code QueryConcurrencyGuard} 有一个<b>已知的清理竞态</b>
+     * （见它的类注释）—— 万一清理失效、表一直涨，那是一个缓慢的内存泄漏，
+     * <b>不会有任何报错</b>。有这个 Gauge，"表在涨"就是一条看得见的曲线，而不是等到 OOM 才知道。
+     *
+     * <p>为什么在途数要暴露：它是容量口径上的 L（见 {@link #GUARD_INFLIGHT} 的注释）。
+     * 读法是「上限 − availablePermits()」，逐闸门求和 —— 不是在闸门上，而是在每次抓取
+     * （Prometheus 默认 15 秒一次）时现算，代价是遍历两张 HashMap。
+     *
+     * @param dataSourceGates 按数据源的闸门（值必须是真的 {@link Semaphore}）
+     * @param userGates 按用户的闸门
+     * @param perDataSourceLimit 每个数据源的许可上限（用来算占用数）
+     * @param perUserLimit 每个用户的许可上限
      */
-    public void registerConcurrencyGateGauges(Map<Long, ?> dataSourceGates, Map<Long, ?> userGates) {
+    public void registerConcurrencyGateGauges(Map<Long, Semaphore> dataSourceGates,
+                                             Map<Long, Semaphore> userGates,
+                                             int perDataSourceLimit,
+                                             int perUserLimit) {
         Gauge.builder(GUARD_GATES, dataSourceGates, Map::size)
                 .description("按数据源的并发闸门条目数")
                 .tag("scope", "data-source")
@@ -669,6 +812,34 @@ public class SqlPlatformMetrics {
                 .tag("scope", "user")
                 .strongReference(true)
                 .register(registry);
+
+        Gauge.builder(GUARD_INFLIGHT, dataSourceGates, gates -> inUse(gates, perDataSourceLimit))
+                .description("此刻正在执行中的查询数（按数据源）")
+                .tag("scope", "data-source")
+                .strongReference(true)
+                .register(registry);
+
+        Gauge.builder(GUARD_INFLIGHT, userGates, gates -> inUse(gates, perUserLimit))
+                .description("此刻正在执行中的查询数（所有用户之和）")
+                .tag("scope", "user")
+                .strongReference(true)
+                .register(registry);
+    }
+
+    /**
+     * 这些闸门上一共占掉多少个许可。
+     *
+     * <p>{@link Semaphore#availablePermits()} 是「还剩几个」，所以占用数 = 上限 − 剩余。
+     * 要<b>对每一把</b>闸门求和，而不是拿某一个闸门代表全局 —— 每个用户/每个数据源各有一把。
+     */
+    private static double inUse(Map<Long, Semaphore> gates, int limit) {
+        double inUse = 0;
+        for (Semaphore gate : gates.values()) {
+            // 上限可能被在线调小（改配置重启），此时 available 会大于新的上限，
+            // 相减得负数会让 Gauge 出现「负的在途数」。夹到 0 更接近真相：那一刻确实没有人在跑。
+            inUse += Math.max(limit - gate.availablePermits(), 0);
+        }
+        return inUse;
     }
 
     public void recordCacheHit() {

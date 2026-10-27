@@ -317,24 +317,48 @@ class SqlValidateUtilTest {
     // ==================================================================
 
     @Nested
-    @DisplayName("写服务器文件")
+    @DisplayName("写服务器文件（在解析之前拦，不是 AST 拦）")
     class IntoOutFile {
 
+        /**
+         * ⚠️ 这一组用例守的是「这条规则<b>还活着</b>」。
+         *
+         * <p>它曾经是一处<b>死代码</b>：检查写在解析<b>之后</b>，而 JSqlParser 4.9
+         * 对任何 {@code SELECT ... INTO ...} 都抛 ParseException —— 于是永远走不到。
+         * 现在它被挪到解析<b>之前</b>（第 0 步），所以下面这几条会拿到
+         * <b>「不允许把查询结果写到服务器文件」</b>，而不是「语法错误」。
+         *
+         * <p>这正是断言 {@code assertRejectedBy} 而不是 {@code assertRejected} 的原因：
+         * <b>只断言"被拒绝"的话，死代码也能通过</b>（它被语法错误兜住了）。
+         */
         @Test
         void shouldRejectIntoOutFileAndDumpFile() {
-            assertRejected("select * from user into outfile '/tmp/x'");
-            assertRejected("select * from user into dumpfile '/tmp/x'");
+            assertRejectedBy("select * from user into outfile '/tmp/x'", "服务器文件");
+            assertRejectedBy("select * from user into dumpfile '/tmp/x'", "服务器文件");
         }
 
         @Test
-        @DisplayName("字面量与注释里的关键词不能被误杀")
-        void shouldNotFalsePositiveOnLiteralsOrComments() {
-            // 解析器重新序列化会丢掉注释，所以注释里提到关键词不算
-            assertAllowed("select 1 -- into outfile");
-            assertAllowed("select 1 /* into outfile */");
-            // 字面量会被屏蔽掉
+        @DisplayName("大小写 / 换行 / 多空格都要拦得住")
+        void shouldRejectRegardlessOfCaseAndWhitespace() {
+            assertRejectedBy("SELECT * FROM user INTO OUTFILE '/tmp/x'", "服务器文件");
+            assertRejectedBy("select * from user into" + "\n" + "outfile '/tmp/x'", "服务器文件");
+            assertRejectedBy("select * from user into   outfile '/tmp/x'", "服务器文件");
+        }
+
+        @Test
+        @DisplayName("字面量里的关键词不能被误杀")
+        void shouldNotFalsePositiveOnLiterals() {
             assertAllowed("select 'into outfile' as note");
             assertAllowed("select id from t where note = 'into dumpfile is blocked'");
+        }
+
+        @Test
+        @DisplayName("已知取舍：注释里提到关键词会被误杀（宁可误杀，不可漏检）")
+        void commentCaseIsRejectedOnPurpose() {
+            // 屏蔽器只处理字符串字面量、不处理注释 —— 这是显式选择的失败方向。
+            // 如果哪天要修，就得加一个注释扫描器（但不能把 /*! 一起抹掉）。
+            assertRejectedBy("select 1 -- into outfile", "服务器文件");
+            assertRejectedBy("select 1 /* into outfile */", "服务器文件");
         }
     }
 

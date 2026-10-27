@@ -105,7 +105,8 @@ public class QueryConcurrencyGuard {
         }
 
         // 把两张表的大小暴露成指标：清理逻辑万一失效，看指标就能发现
-        metrics.registerConcurrencyGateGauges(dataSourceGates, userGates);
+        metrics.registerConcurrencyGateGauges(dataSourceGates, userGates,
+                this.perDataSourceLimit, this.perUserLimit);
     }
 
     /**

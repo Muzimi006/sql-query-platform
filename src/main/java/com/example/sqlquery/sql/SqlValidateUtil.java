@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * SQL 校验入口。<b>全项目只有这一个入口</b> —— 查询链路和导出链路共用它。
@@ -51,26 +52,43 @@ import java.util.Set;
  * <p>换成 AST 之后，判断依据是"<b>这里是不是一次函数调用 / 一张表</b>"，
  * 而不是"<b>文本里有没有这几个字符</b>"：上面的四条全部被正确处理。
  *
- * <h2>为什么 AST 之外还要保留两个字符串检查</h2>
+ * <h2>为什么 AST 之外还有字符串检查（而且分成两处）</h2>
  *
- * <p>因为<b>解析器看不见的东西，AST 自然也检查不到</b>：
+ * <p>这里必须把<b>两种完全不同的情况</b>分开 —— 混成一句「解析器看不见」，会得出错误结论：
  *
- * <ul>
- *   <li><b>MySQL 可执行注释 {@code /*! ... *&#47;}</b>：MySQL 会把里面的内容
- *       当作真正的 SQL 执行，而 JSqlParser 把它当普通注释<b>直接丢掉</b>。
- *       实测：{@code select /*!50000 sleep(1)*&#47; as x} 在 MySQL 上耗时 1096ms，
- *       说明注释里的 SLEEP 确实执行了，而解析出来的 AST 里干干净净。
- *       所以这一条<b>只能</b>对原始字符串判断。</li>
- *   <li><b>{@code INTO OUTFILE} / {@code INTO DUMPFILE}</b>：JSqlParser 4.9 解析不了它，
- *       会先以「语法错误」被拦下。但"拦得住"是解析器的偶然行为，不是我们的规则 ——
- *       哪天一升级它认识了这个语法，防线就静默消失了。所以这里再明确拦一次。</li>
- * </ul>
+ * <table border="1">
+ *   <caption>两类「AST 管不到」</caption>
+ *   <tr><th>东西</th><th>解析器的行为</th><th>能不能靠 AST 拦</th><th>检查放在哪</th></tr>
+ *   <tr><td><b>{@code /*! ... *&#47;}</b> 可执行注释</td>
+ *       <td><b>解析成功</b>，但把整段注释<b>丢弃</b>（AST 里干干净净）</td>
+ *       <td>❌ 看不见，无从拦起</td>
+ *       <td><b>解析之后</b>（第 4 步）</td></tr>
+ *   <tr><td><b>{@code INTO OUTFILE} / {@code INTO DUMPFILE}</b></td>
+ *       <td><b>解析直接失败</b>：4.9 对<b>任何</b> {@code SELECT ... INTO ...} 都抛 ParseException
+ *           （实测 {@code INTO OUTFILE} / {@code INTO DUMPFILE} / {@code INTO @v} / {@code INTO t} 全失败）</td>
+ *       <td>❌ <b>AST 里根本没有 INTO 节点</b> —— 不是「看不见」，是「走不到」</td>
+ *       <td><b>解析之前</b>（第 0 步）</td></tr>
+ * </table>
  *
- * <p>这两个检查都跑在 {@link #stripStringLiterals} 之后的结果上，
- * 避免"字符串字面量里恰好含这几个字符"造成的误杀；
- * {@code INTO OUTFILE} 那一条还额外跑在 {@code statement.toString()} 上 ——
- * AST 重新序列化会<b>丢掉所有注释</b>，于是 {@code select 1 -- into outfile}
- * 这种"注释里提到关键词"的写法不会被误判。
+ * <p>⚠️ 这一条<b>曾经写错</b>，并因此变成一处死代码：早期把 {@code INTO OUTFILE} 的检查放在
+ * 解析<b>之后</b>，而解析在第 1 步就抛异常了 —— 于是它永远不会被执行。
+ * 看上去「有两道字符串兜底」，实际只有一道在跑。
+ *
+ * <p>把 {@code INTO OUTFILE} 提前到解析<b>之前</b>，有两个好处：
+ * <ol>
+ *   <li>它变成<b>活规则</b>，并且给出的提示是「不允许把查询结果写到服务器文件」，
+ *       而不是 {@code 语法错误：Encountered unexpected token: INTO} —— 后者既没说危险，也没说怎么改；</li>
+ *   <li><b>将来-proof</b>：哪天 JSqlParser 支持了这个语法，「语法错误」那道偶然防线会消失，
+ *       而这条规则照样拦得住。</li>
+ * </ol>
+ *
+ * <p>两个检查都跑在 {@link #stripStringLiterals} 之后的结果上，避免
+ * 「字符串字面量里恰好含这几个字符」造成的误杀（{@code select 'into outfile' as note} 必须放行）。
+ *
+ * <p>⚠️ <b>已知取舍</b>：屏蔽器只处理字符串字面量、不处理注释，所以
+ * {@code select 1 -- into outfile} 这种「注释里提到关键词」的合法语句会被误杀。
+ * 方向是安全的（宁可误杀，不可漏检）；真要修得再加一个注释扫描器 ——
+ * 而那个扫描器<b>不能</b>把 {@code /*!} 一起抹掉，否则第 4 步的可执行注释检查会失效。
  *
  * <h2>这套检查的边界（必须说清楚）</h2>
  *
@@ -121,6 +139,13 @@ public final class SqlValidateUtil {
     private static final String EXECUTABLE_COMMENT_MARKER = "/*!";
 
     /**
+     * {@code INTO OUTFILE} / {@code INTO DUMPFILE} 的匹配式。
+     *
+     * <p>{@code \s+} 是必须的：两个关键字之间可以是任意空白、换行、多个空格。
+     * 匹配前统一转小写，所以这里不用 CASE_INSENSITIVE。 */
+    private static final Pattern INTO_FILE_PATTERN = Pattern.compile("into\\s+(out|dump)file");
+
+    /**
      * 校验通过之后带出来的信息。
      *
      * @param sqlType 语句类型
@@ -157,6 +182,33 @@ public final class SqlValidateUtil {
             throw new BusinessException("无法确定该数据源的方言，拒绝执行");
         }
 
+        // 第 0 步：**解析之前**就要拦的一类 —— {@code INTO OUTFILE} / {@code INTO DUMPFILE}
+        //
+        // ⚠️ 为什么放在解析之前，而不是第 4 步：
+        //    JSqlParser 4.9 **对任何** {@code SELECT ... INTO ...} 都解析失败
+        //    （实测 {@code INTO OUTFILE} / {@code INTO DUMPFILE} / {@code INTO @v} / {@code INTO t}
+        //     全部抛 ParseException），所以 AST 里**根本不存在 INTO 节点**，
+        //    也就无从"用 AST 拦"；而放在解析之后，它永远走不到 —— 是**死代码**。
+        //
+        //    放到解析之前，它是一条**活规则**，而且能给用户一句有用的话，
+        //    而不是 {@code 语法错误：Encountered unexpected token: "INTO"} ——
+        //    后者既没说明危险，也让人不知道该怎么改。
+        //
+        // ⚠️ 另外这仍然是**将来-proof** 的：哪天 JSqlParser 认识了这个语法，
+        //    它会被解析成功、绕开"语法错误"这道偶然防线，而这条规则照样拦。
+        //
+        // ⚠️ 已知取舍：只屏蔽了**字符串字面量**，没有屏蔽**注释** ——
+        //    {@code SELECT 1 -- into outfile} 这种"注释里提到关键词"的合法语句会被误杀。
+        //    方向是安全的（宁可误杀）；真要修就得再加一个注释扫描器，见类注释。
+        String withoutLiterals = stripStringLiterals(sql, dialect);
+        // ⚠️ 含 {@code /*!} 时**跳过**这一步：可执行注释由第 4 步专门处理，
+        //    而且它的提示更准确（「包含可执行注释」比「包含 INTO OUTFILE」更贴近危险本身）。
+        //    {@code select 1 /*!50000 into outfile '/tmp/x'*&#47;} 这种写法两种判定都成立，
+        //    这里刻意让第 4 步报，避免"同一句 SQL 两种说法"。
+        if (!withoutLiterals.contains(EXECUTABLE_COMMENT_MARKER)) {
+            checkIntoOutFile(withoutLiterals);
+        }
+
         // 第 1 步：解析 + 单语句
         Statement statement = parseSingleStatement(sql);
 
@@ -182,9 +234,10 @@ public final class SqlValidateUtil {
         checkDangerousFunctions(dialect, inspector.foundFunctions);
         checkSystemSchema(dialect, tables);
 
-        // 第 4 步：解析器看不见的两个东西，只能回到字符串上判断
-        checkExecutableComment(stripStringLiterals(sql, dialect));
-        checkIntoOutFile(stripStringLiterals(statement.toString(), dialect));
+        // 第 4 步：解析器**看不见**（解析成功但内容被丢弃）的东西，只能回到字符串上判断。
+        //    ⚠️ 只剩 {@code /*! ... */} 一种了 —— {@code INTO OUTFILE} 已挪到第 0 步，
+        //    因为它压根解析不出来（不是"看不见"，是"解析直接失败"）。
+        checkExecutableComment(withoutLiterals);
 
         return new ValidationResult(sqlType, tables);
     }
@@ -271,9 +324,20 @@ public final class SqlValidateUtil {
         }
     }
 
-    private static void checkIntoOutFile(String sqlWithoutLiteralsOrComments) {
-        String lower = sqlWithoutLiteralsOrComments.toLowerCase(Locale.ROOT);
-        if (lower.contains("into outfile") || lower.contains("into dumpfile")) {
+    /**
+     * 拦 {@code INTO OUTFILE} / {@code INTO DUMPFILE}（把查询结果写到数据库服务器文件）。
+     *
+     * <p>⚠️ 为什么用正则而不是 {@code contains("into outfile")}：
+     * SQL 里两个关键字之间可以是<b>任意空白、换行、多个空格</b>，
+     * {@code select * from t into\n  outfile '/tmp/x'} 是完全合法的 MySQL 语句，
+     * 而 {@code contains} 只认一个空格 —— 这条用例是补测试时才发现的。
+     *
+     * <p>⚠️ 这是**解析之前**就做的检查（见 {@link #validate} 第 0 步）：
+     * JSqlParser 4.9 对任何 {@code SELECT ... INTO ...} 都解析失败，
+     * 所以放在解析之后等于永远不执行。
+     */
+    private static void checkIntoOutFile(String sqlWithoutLiterals) {
+        if (INTO_FILE_PATTERN.matcher(sqlWithoutLiterals.toLowerCase(Locale.ROOT)).find()) {
             throw new BusinessException("SQL包含危险操作：不允许把查询结果写到服务器文件");
         }
     }
