@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -251,6 +252,14 @@ public class SqlPlatformMetrics {
     /** 六段计时器，按 stage 缓存。见 {@link #recordQueryStage} 里为什么懒创建 + 缓存。 */
     private final Map<String, Timer> stageTimers = new ConcurrentHashMap<>();
 
+    /** 合法的段名。{@link #recordQueryStage} 只认这几个 —— 见那里的注释。 */
+    private static final Set<String> STAGE_NAMES = Set.of(
+            STAGE_GATE, STAGE_METADATA, STAGE_VALIDATE,
+            STAGE_CONNECTION, STAGE_EXECUTE, STAGE_ASSEMBLE);
+
+    /** 上次对「未知 stage」告警的时间戳，用来限流（热路径上不能刷日志）。 */
+    private final AtomicLong lastUnknownStageWarnAt = new AtomicLong();
+
     public SqlPlatformMetrics(MeterRegistry registry) {
         this.registry = registry;
 
@@ -305,6 +314,15 @@ public class SqlPlatformMetrics {
      * @param costNanos 该段耗时（纳秒）
      */
     public void recordQueryStage(String stage, long costNanos) {
+        // ⚠️ 这里必须校验：stage 是 public 方法的裸 String 参数，一旦有人把
+        // userId / dataSourceId / SQL 片段拼进来，每来一个值就多一条时间线 ——
+        // 指标基数随请求增长是 Prometheus 最常见的自伤方式，而且**不会有任何报错**。
+        // 宁可丢一条样本，也不开这个口子（丢样本会被这条 WARN 抓到）。
+        if (!STAGE_NAMES.contains(stage)) {
+            warnUnknownStage(stage);
+            return;
+        }
+
         // 缓存 Timer 而不是每次 builder(...).register(...)：
         // 后者每次调用都要构造一次 Meter.Id（装标签、算 hash、过 MeterFilter 链）并分配一个 Duration。
         // 这六段都在查询热路径上，一次查询六次 Id 构造是白给的开销；
@@ -319,6 +337,22 @@ public class SqlPlatformMetrics {
                         .publishPercentiles(0.5, 0.95, 0.99)
                         .register(registry))
                 .record(Math.max(costNanos, 0), TimeUnit.NANOSECONDS);
+    }
+
+    /**
+     * 「有人传了第 7 个段名」的告警，{@link #recordQueryStage} 里调用。
+     *
+     * <p>和 Redis 降级日志用同一个限流间隔：这条路径在查询热路径上，
+     * 真出问题时会每请求一条 —— 那样日志本身就是新的故障。
+     */
+    private void warnUnknownStage(String stage) {
+        long now = System.currentTimeMillis();
+        long last = lastUnknownStageWarnAt.get();
+        if (now - last < DEGRADATION_LOG_INTERVAL_MS || !lastUnknownStageWarnAt.compareAndSet(last, now)) {
+            return;
+        }
+        log.warn("recordQueryStage 收到未知的 stage={}，已忽略。合法段名只有 6 个（STAGE_* 常量）："
+                + "把变量拼进标签会让指标基数随请求增长。", stage);
     }
 
     public void recordQueryTruncated() {

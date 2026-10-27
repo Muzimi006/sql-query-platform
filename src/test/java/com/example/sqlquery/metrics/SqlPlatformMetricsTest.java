@@ -400,6 +400,26 @@ class SqlPlatformMetricsTest {
         assertEquals(0.0, scopeGauge(SqlPlatformMetrics.GUARD_INFLIGHT, "user"));
     }
 
+    @Test
+    @DisplayName("⭐ 有人把变量拼进 stage 标签时必须被挡住 —— 一条也不能进注册表")
+    void unknownStageShouldBeIgnoredInsteadOfCreatingATimeSeries() {
+        // stage 是 public 方法的裸 String 参数，这是这段埋点唯一的薄弱环节：
+        // 一旦有人写成 recordQueryStage("datasource-" + id, cost)，
+        // 每来一个数据源就多一条时间线，而且**不会有任何报错**。
+        // 这一条钉住「宁可丢样本，也不开这个口子」。
+        metrics.recordQueryStage("datasource-7", 1_000L);
+        metrics.recordQueryStage("userId-42", 1_000L);
+        metrics.recordQueryStage("", 1_000L);
+
+        assertNull(registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION).timer(),
+                "非法段名一条都不该进注册表 —— 进了就是基数泄漏的开始");
+
+        // 合法段名照常工作，说明校验只挡了非法值，没有把整条路径关掉
+        metrics.recordQueryStage(SqlPlatformMetrics.STAGE_GATE, 1_000L);
+        assertNotNull(registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION).timer());
+        assertEquals(1, registry.find(SqlPlatformMetrics.QUERY_STAGE_DURATION).timers().size());
+    }
+
     private HikariDataSource newPool(int active, int idle, int total, int waiting) {
         HikariPoolMXBean bean = org.mockito.Mockito.mock(HikariPoolMXBean.class);
         org.mockito.Mockito.when(bean.getActiveConnections()).thenReturn(active);
