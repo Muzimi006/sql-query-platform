@@ -37,6 +37,24 @@ class DbSourceCircuitBreakerTest {
      * 这个类要验的是"熔断器认不认得出基础设施失败"，指标只是记录，
      * 用真实现能顺带保证计数那条路径不会抛异常。
      */
+    /**
+     * 冷却窗口取允许的最小值（1 秒）。
+     *
+     * <p>真实类内部用的是 `System.currentTimeMillis()`，<b>没有注入时钟的口子</b>
+     * （见 `DbSourceCircuitBreakerTuningTest` 的说明），所以要跨过冷却窗口只能真等。
+     * 用例里的等待都是「比窗口略长」的下界：机器慢只会让它更稳，不会让它变红。
+     */
+    private DbSourceCircuitBreaker quickBreaker() {
+        return new DbSourceCircuitBreaker(3, 1, new SqlPlatformMetrics(new SimpleMeterRegistry()));
+    }
+
+    /** 用连接类失败把它打开（阈值 3）。 */
+    private void openIt(DbSourceCircuitBreaker breaker) {
+        for (int i = 0; i < 3; i++) {
+            breaker.recordFailure(DATA_SOURCE_ID, new SQLTransientConnectionException("池子拿不到连接"));
+        }
+    }
+
     private DbSourceCircuitBreaker breaker() {
         return new DbSourceCircuitBreaker(3, 60_000, new SqlPlatformMetrics(new SimpleMeterRegistry()));
     }
@@ -102,5 +120,55 @@ class DbSourceCircuitBreakerTest {
     @DisplayName("没有失败过的数据源永远是放行的")
     void freshDataSourceShouldBeAllowed() {
         assertTrue(breaker().allowRequest(DATA_SOURCE_ID));
+    }
+
+    @Test
+    @DisplayName("⭐⭐ 半开探针撞上业务失败 → 必须重新计时，不能永久卡在 HALF_OPEN")
+    void halfOpenProbeFailingWithBusinessErrorMustNotStickTheBreaker() throws Exception {
+        // 复现步骤就是这四条断言：
+        //   ① 连续连接失败 → OPEN
+        //   ② 冷却到期 → 下一个请求被当作**探针**放进去，state = HALF_OPEN
+        //   ③ 这个探针撞上的是**业务失败**（用户 SQL 写错）→ 不属于基础设施失败
+        //   ④ 再等一个冷却周期 —— 如果还拒绝，说明 state 永远停在 HALF_OPEN
+        //
+        // 后果不是「少一个可用数据源」，是**这个数据源对所有人永久不可用**，
+        // 直到进程重启。熔断器本来是为可用性服务的，这里反过来变成永久阻断。
+        DbSourceCircuitBreaker breaker = quickBreaker();
+        openIt(breaker);
+        assertFalse(breaker.allowRequest(DATA_SOURCE_ID), "打开期间必须拒绝");
+
+        Thread.sleep(1_200);
+        assertTrue(breaker.allowRequest(DATA_SOURCE_ID), "冷却到期后必须放一个探针进去");
+
+        // 探针连上了库、拿到了回应，只是用户的 SQL 写错了
+        breaker.recordFailure(DATA_SOURCE_ID, new BusinessException("Unknown column 'x'"));
+
+        Thread.sleep(1_200);
+        assertTrue(breaker.allowRequest(DATA_SOURCE_ID),
+                "半开探针失败后必须重新计时并再次放行；"
+                        + "停在 HALF_OPEN 等于这个数据源对所有人永久返回「已暂时熔断」");
+    }
+
+    @Test
+    @DisplayName("⭐ 探针发出去了却一直没有回执（线程被杀 / 漏调）→ 也不能永久卡死")
+    void lostProbeWithoutFeedbackMustNotStickTheBreaker() throws Exception {
+        // 上一条件用修好之后，唯一还会卡死 HALF_OPEN 的场景是「探针没有任何回执」：
+        // 探针线程被 kill，或者将来有人改调用链时漏调 recordSuccess / recordFailure。
+        // 所以半开状态自己也要有**超时**兜底 —— 不能只在两个回调里做状态迁移。
+        DbSourceCircuitBreaker breaker = quickBreaker();
+        openIt(breaker);
+        assertFalse(breaker.allowRequest(DATA_SOURCE_ID), "打开期间必须拒绝");
+
+        Thread.sleep(1_200);
+        assertTrue(breaker.allowRequest(DATA_SOURCE_ID), "冷却到期后必须放一个探针进去");
+
+        // 探针一直没有回执
+        Thread.sleep(1_200);
+        assertFalse(breaker.allowRequest(DATA_SOURCE_ID),
+                "探针超时按「重新熔断」处理：这一轮先拒，不要连放两个探针");
+
+        Thread.sleep(1_200);
+        assertTrue(breaker.allowRequest(DATA_SOURCE_ID),
+                "再下一个冷却周期必须放新的探针 —— 否则同样是永久卡死");
     }
 }

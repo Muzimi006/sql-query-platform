@@ -46,8 +46,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ul>
  *   <li><b>JVM 内</b>，多实例各判各的 —— 和连接池一致（池子也是每实例一份），所以是对齐的；</li>
  *   <li>阈值的取值<b>没有实测依据</b>，是按"5 个连接 × 一次失败"估的，这一点在文档里如实标注；</li>
- *   <li>半开状态只放<b>一个</b>请求进去探测，如果这个探测请求恰好因为别的原因失败，
- *       会重新熔断 —— 代价是多等一个周期，可以接受。</li>
+ *   <li>半开状态只放<b>一个</b>请求进去探测。<b>这个探针只要没有明确成功，就重新熔断</b> ——
+ *       包括"它撞上的其实是一次业务失败"（用户 SQL 写错）：那种情况下数据源确实活着，
+ *       但**没有成功样本**，直接恢复流量不划算；代价只是多等一个冷却周期。
+ *       <p>⚠️ 这条以前是<b>做不到</b>的：{@code recordFailure} 在"业务失败"那一行提前 return，
+ *       状态一字未改，于是熔断器永久停在 {@code HALF_OPEN} —— 这个数据源对所有用户
+ *       永远返回"已暂时熔断"，直到进程重启。<b>熔断器反过来变成了永久阻断</b>，见难题 #11。</li>
+ *   <li>探针如果<b>根本没有回执</b>（线程被 kill / 将来改调用链时漏调回调），半开状态自己也有
+ *       一条超时出路：超过一个冷却窗口就按"探测失败"重新熔断，不会永久停在半开。</li>
  * </ul>
  */
 @Slf4j
@@ -68,6 +74,14 @@ public class DbSourceCircuitBreaker {
         State state = State.CLOSED;
         int consecutiveFailures = 0;
         long openedAt = 0;
+        /**
+         * 进入半开状态的时刻。
+         *
+         * <p>唯一用途是给「探针发出去了、却一直没有回执」兜底：没有它，半开状态只能靠
+         * `recordSuccess` / `recordFailure` 两个回调离开；探针线程被 kill、
+         * 或将来有人改调用链时漏调这两个方法，就会永久停在 HALF_OPEN（见难题 #11）。
+         */
+        long halfOpenedAt = 0;
     }
 
     private final int failureThreshold;
@@ -104,13 +118,25 @@ public class DbSourceCircuitBreaker {
                 if (System.currentTimeMillis() - breaker.openedAt >= openMillis) {
                     // 冷却时间到了：转半开，放这一次请求进去试探
                     breaker.state = State.HALF_OPEN;
+                    breaker.halfOpenedAt = System.currentTimeMillis();
                     log.info("数据源熔断器进入半开状态，放一个请求探测。dataSourceId={}", dataSourceId);
                     return true;
                 }
                 metrics.recordCircuitRejected();
                 return false;
             }
-            // HALF_OPEN：已经有别的请求在探测了，其它的一律拒绝
+            // HALF_OPEN：已经有别的请求在探测了，其它的一律拒绝。
+            //
+            // ⚠️ 但这里必须**自己**有一条超时出路：半开只能靠 recordSuccess / recordFailure
+            //    两个回调离开；探针线程被 kill、或调用链改动时漏调，就再没人改状态了 ——
+            //    那会让这个数据源对所有人永久返回「已暂时熔断」，直到进程重启。
+            //    所以探针迟迟没有回执时，按一次「探测失败」处理：重新熔断、重新计时。
+            if (System.currentTimeMillis() - breaker.halfOpenedAt >= openMillis) {
+                breaker.state = State.OPEN;
+                breaker.openedAt = System.currentTimeMillis();
+                log.warn("半开探针超过 {} 秒没有回执，重新熔断并重新计时。dataSourceId={}",
+                        openMillis / 1000, dataSourceId);
+            }
             metrics.recordCircuitRejected();
             return false;
         }
@@ -150,28 +176,46 @@ public class DbSourceCircuitBreaker {
      * @return 这次失败是否属于"数据源本身的问题"
      */
     public boolean recordFailureAndClassify(Long dataSourceId, Throwable error) {
-        if (!isInfrastructureFailure(error)) {
-            return false;
-        }
+        boolean infrastructure = isInfrastructureFailure(error);
+        // ⚠️ 即使不是基础设施失败，也要交给 recordFailure —— 因为**半开探针失败必须重新计时**。
+        //    以前这里直接 return，于是"探针撞上业务失败"这条路径既不计数也不改状态，
+        //    熔断器就永久停在 HALF_OPEN（见难题 #11）。
         recordFailure(dataSourceId, error);
-        return true;
+        return infrastructure;
     }
 
     /**
      * 这一次打失败了。<b>只有"连接类"失败才计入熔断</b> —— 见类注释里那张表。
      */
     public void recordFailure(Long dataSourceId, Throwable error) {
-        if (!isInfrastructureFailure(error)) {
-            return;
+        boolean infrastructure = isInfrastructureFailure(error);
+
+        Breaker breaker = breakers.get(dataSourceId);
+        if (breaker == null) {
+            // 没熔断过的数据源遇到业务失败：什么都不用做 —— 连表项都不建
+            // （否则一本正经地给每个写错 SQL 的用户留一条空记录）
+            if (!infrastructure) {
+                return;
+            }
+            breaker = breakers.computeIfAbsent(dataSourceId, k -> new Breaker());
         }
 
-        Breaker breaker = breakers.computeIfAbsent(dataSourceId, k -> new Breaker());
         synchronized (breaker) {
             if (breaker.state == State.HALF_OPEN) {
-                // 探测也失败 → 重新熔断，重新开始计时
+                // ⭐ 探测失败 → 重新熔断，重新开始计时。
+                //    **故意不看是不是基础设施失败**：半开只放了这一个探针，它没成功就不能恢复流量；
+                //    而"探针是业务失败"也说明不了链路整体健康（可能恰好这次 SQL 写错）。
+                //    代价只是多等一个冷却周期 —— 但换来的是**绝不会永久卡在半开**。
                 breaker.state = State.OPEN;
                 breaker.openedAt = System.currentTimeMillis();
-                log.warn("数据源探测失败，继续熔断 {} 秒。dataSourceId={}", openMillis / 1000, dataSourceId);
+                log.warn("数据源探测失败（判定={}），重新熔断 {} 秒。dataSourceId={}",
+                        infrastructure ? "基础设施" : "业务", openMillis / 1000, dataSourceId);
+                return;
+            }
+
+            // 到这里只剩 CLOSED：业务失败不计入连续失败，否则一个人写错 5 次 SQL
+            // 就能把整个数据源对所有人熔断（见类注释那张表）。
+            if (!infrastructure) {
                 return;
             }
 
