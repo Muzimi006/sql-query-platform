@@ -213,8 +213,12 @@ public class DbSourceCircuitBreaker {
                 return;
             }
 
-            // 到这里只剩 CLOSED：业务失败不计入连续失败，否则一个人写错 5 次 SQL
-            // 就能把整个数据源对所有人熔断（见类注释那张表）。
+            // 走到这里，状态只可能是 CLOSED 或 OPEN（半开已经在上面处理并 return 了）——
+            // **不会因为这次调用变成半开**：半开的唯一入口是 allowRequest() 里「OPEN 冷却到期」那一句。
+            //
+            // 业务失败不计入连续失败，否则一个人写错 5 次 SQL 就能把整个数据源对所有人熔断
+            // （见类注释那张表）。OPEN 状态下收到迟到失败也同样直接忽略：它回到 OPEN 与否
+            // 只由冷却时间决定，不该被历史请求的结局左右。
             if (!infrastructure) {
                 return;
             }
