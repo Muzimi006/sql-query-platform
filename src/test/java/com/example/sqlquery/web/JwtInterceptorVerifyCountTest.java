@@ -17,6 +17,7 @@ import java.util.Date;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -37,6 +38,7 @@ class JwtInterceptorVerifyCountTest {
     private static final String SECRET = "test-secret-for-unit-test-only";
 
     private JwtUtil jwtUtil;
+    private TokenBlacklistService blacklistService;
     private JwtInterceptor interceptor;
 
     @BeforeEach
@@ -46,7 +48,7 @@ class JwtInterceptorVerifyCountTest {
         ReflectionTestUtils.setField(jwtUtil, "secret", SECRET);
         ReflectionTestUtils.setField(jwtUtil, "expireDays", 7);
 
-        TokenBlacklistService blacklistService = Mockito.mock(TokenBlacklistService.class);
+        blacklistService = Mockito.mock(TokenBlacklistService.class);
         Mockito.when(blacklistService.contains(Mockito.anyString())).thenReturn(false);
 
         interceptor = new JwtInterceptor(jwtUtil, blacklistService);
@@ -171,5 +173,64 @@ class JwtInterceptorVerifyCountTest {
 
         assertFalse(interceptor.preHandle(requestWithToken(expired), response, new Object()));
         assertEquals(401, response.getStatus());
+    }
+
+    /**
+     * ★ 顺序回归：**验签必须发生在查黑名单之前**。
+     *
+     * <p>改造前 {@code preHandle} 是「先 {@code contains()}、后 {@code verifyToken()}」。
+     * 功能上看不出问题（伪造的 token 最终一样是 401），但代价被藏起来了：
+     * <b>任何伪造 / 过期的 token 都会先白花一次 Redis 往返</b> ——
+     * 验签是纯 CPU、零 IO，黑名单要打一次 Redis，反过来的话
+     * 等于把「未认证流量」原样放大到 Redis 上。
+     *
+     * <p>同时这条用例守住了 {@code TokenBlacklistServiceImpl.contains()} 里 fail-open 的
+     * 前提：它写着「走到这里说明签名已验过且未过期」。顺序一旦反了，那句话就是假的。
+     *
+     * <p>反向验证：把 {@code preHandle} 里两段调回旧顺序，这条必红。
+     */
+    @Test
+    void forgedTokenMustNotReachBlacklist() throws Exception {
+        String forged = JWT.create()
+                .withClaim("userId", 1L)
+                .withClaim("username", "attacker")
+                .withClaim("role", "ADMIN")
+                .withExpiresAt(new Date(System.currentTimeMillis() + 3600_000L))
+                .sign(Algorithm.HMAC256("attacker-guessed-secret"));
+
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        assertFalse(interceptor.preHandle(requestWithToken(forged), response, new Object()));
+        assertEquals(401, response.getStatus());
+        Mockito.verify(blacklistService, Mockito.never()).contains(Mockito.anyString());
+    }
+
+    /** 过期 token 同理：验签就该拒掉，不该先去 Redis 查一次黑名单。 */
+    @Test
+    void expiredTokenMustNotReachBlacklist() throws Exception {
+        ReflectionTestUtils.setField(jwtUtil, "expireDays", -1);
+        String expired = jwtUtil.generateToken(1L, "wulele", "USER");
+
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        assertFalse(interceptor.preHandle(requestWithToken(expired), response, new Object()));
+        assertEquals(401, response.getStatus());
+        Mockito.verify(blacklistService, Mockito.never()).contains(Mockito.anyString());
+    }
+
+    /** 合法 token 但已被拉黑（登出）：403 那条消息要能区分「无效」和「已失效」。 */
+    @Test
+    void blacklistedTokenMustBeRejected() throws Exception {
+        String token = jwtUtil.generateToken(1L, "wulele", "USER");
+        Mockito.when(blacklistService.contains(token)).thenReturn(true);
+
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        assertFalse(interceptor.preHandle(requestWithToken(token), response, new Object()));
+        assertEquals(401, response.getStatus());
+        assertTrue(response.getContentAsString().contains("Token已失效"),
+                "登出与伪造要给出不同文案，实际：" + response.getContentAsString());
+        // 被拒的请求不能把身份留在 ThreadLocal 里
+        assertNull(UserContext.get());
     }
 }

@@ -63,7 +63,9 @@ public class TokenBlacklistServiceImpl implements TokenBlacklistService {
      * 判断 token 是否已被拉黑。
      *
      * <p><b>失败路径是显式选择的"放行"（fail-open）</b>，理由：
-     * 能走到这里说明 token 的<b>签名已经验过、且尚未过期</b>，它本身是一个合法签发的凭据；
+     * 调用方 {@code JwtInterceptor} <b>验签在前、查黑名单在后</b>（顺序不能反，见那里的注释），
+     * 所以能走到这里说明 token 的<b>签名已经验过、且尚未过期</b>（auth0 的 verifier 同时校验
+     * 签名与 {@code exp}），它本身是一个合法签发的凭据；
      * 黑名单提供的是"提前失效"这个便利，不是唯一的防线。
      * 反过来如果 Redis 一挂就拒绝所有请求，一次缓存故障会放大成整站不可用
      * （实测复现过：Redis 停掉后除注册登录外所有接口返回「系统异常」）。

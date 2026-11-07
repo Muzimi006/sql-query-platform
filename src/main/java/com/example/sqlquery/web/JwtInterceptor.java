@@ -41,15 +41,24 @@ public class JwtInterceptor implements HandlerInterceptor {
         String token = authHeader.substring(7);
 
         try {
+            // 只验一次签：DecodedJWT 里已经包含全部 claim，
+            // 这里传对象而不是字符串，避免 getUserId / getRole 各自再验一遍。
+            //
+            // ⚠️ 顺序不能反：**先验签、再查黑名单**。两点理由 ——
+            // ① 验签是纯 CPU 计算、零 IO；黑名单要打一次 Redis。反过来的话，
+            //    任何伪造/过期的 token 都会先把一次 Redis 往返花掉 ——
+            //    等于把未认证流量直接放大到 Redis 上。
+            // ② 只有验过签，`TokenBlacklistService.contains()` 里那句
+            //    「走到这里说明签名已验过且未过期」才成立（它据此选择 fail-open）。
+            DecodedJWT jwt = jwtUtil.verifyToken(token);
+
             if (tokenBlacklistService.contains(token)) {
                 response.setStatus(401);
                 response.setContentType("application/json;charset=UTF-8");
                 response.getWriter().write("{\"code\":401,\"message\":\"Token已失效\",\"data\":null}");
                 return false;
             }
-            // 只验一次签：DecodedJWT 里已经包含全部 claim，
-            // 这里传对象而不是字符串，避免 getUserId / getRole 各自再验一遍
-            DecodedJWT jwt = jwtUtil.verifyToken(token);
+
             UserContext.set(jwtUtil.getUserId(jwt));
             UserContext.setRole(jwtUtil.getRole(jwt));
             return true;
