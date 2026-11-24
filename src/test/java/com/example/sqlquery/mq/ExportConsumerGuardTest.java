@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 
 /**
  * 导出链路的**两个执行保护**：查询超时与行数上限。
@@ -101,6 +102,28 @@ class ExportConsumerGuardTest {
 
         // 多读一行：用来区分"刚好等于上限"和"被截断了还有更多"
         Mockito.verify(statement).setMaxRows(TEST_MAX_ROWS + 1);
+    }
+
+    @Test
+    @DisplayName("⭐⭐ 导出必须按 300 秒预算放宽网络读超时（否则 60 秒就被 socketTimeout 打断）")
+    void generateCsvMustWidenNetworkTimeout() throws Exception {
+        Connection connection = Mockito.mock(Connection.class);
+        Statement statement = Mockito.mock(Statement.class);
+        ResultSet resultSet = Mockito.mock(ResultSet.class);
+        ResultSetMetaData metaData = Mockito.mock(ResultSetMetaData.class);
+
+        Mockito.when(connectionManager.getConnection(any(DbSource.class))).thenReturn(connection);
+        Mockito.when(connection.createStatement()).thenReturn(statement);
+        Mockito.when(statement.executeQuery(anyString())).thenReturn(resultSet);
+        Mockito.when(resultSet.getMetaData()).thenReturn(metaData);
+        Mockito.when(metaData.getColumnCount()).thenReturn(0);
+        Mockito.when(resultSet.next()).thenReturn(false);
+
+        consumer.generateCsv(new DbSource(), "select 1", tempCsv());
+
+        // 网络超时 = 语句超时 + 30 秒余量。没有这一句，300 秒预算形同虚设。
+        Mockito.verify(connection).setNetworkTimeout(any(java.util.concurrent.Executor.class),
+                eq((TEST_TIMEOUT_SECONDS + 30) * 1000));
     }
 
     @Test

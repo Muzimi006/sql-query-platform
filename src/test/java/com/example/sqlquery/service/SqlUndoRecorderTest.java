@@ -1,13 +1,19 @@
 package com.example.sqlquery.service;
 
+import com.example.sqlquery.entity.DbSource;
+import com.example.sqlquery.infra.ConnectionManager;
 import com.example.sqlquery.sql.SqlDialect;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -248,5 +254,30 @@ class SqlUndoRecorderTest {
             map.put((String) kv[i], kv[i + 1]);
         }
         return map;
+    }
+
+    // ------------------------------------------------------------------
+    // 网络读超时：写链路预算 120 秒，不能沿用连接串里 60 秒的默认值
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("⭐⭐ 写语句执行必须按 120 秒预算放宽网络读超时（否则 60 秒就被 socketTimeout 打断）")
+    void executeWithUndoMustWidenNetworkTimeout() throws Exception {
+        ConnectionManager connectionManager = Mockito.mock(ConnectionManager.class);
+        Connection connection = Mockito.mock(Connection.class);
+        Statement statement = Mockito.mock(Statement.class);
+        Mockito.when(connectionManager.getConnection(Mockito.any())).thenReturn(connection);
+        Mockito.when(connection.createStatement()).thenReturn(statement);
+        Mockito.when(statement.executeUpdate(Mockito.anyString())).thenReturn(1);
+
+        DbSource dbSource = new DbSource();
+        dbSource.setType("MYSQL");
+        SqlUndoRecorder recorder = new SqlUndoRecorder(connectionManager, new ObjectMapper());
+
+        // INSERT 无法生成反向 SQL → 走「不带留存执行」路径，正好够验证网络超时已设置
+        recorder.executeWithUndo(dbSource, "insert into t_user (id) values (1)");
+
+        // 网络超时 = 语句超时（默认 120 秒）+ 10 秒余量
+        Mockito.verify(connection).setNetworkTimeout(Mockito.any(Executor.class), Mockito.eq(130_000));
     }
 }

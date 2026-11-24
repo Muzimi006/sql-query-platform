@@ -28,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 /**
  * 执行工单的写语句，**顺便把「前镜像 + 反向 SQL」留下来**。
@@ -96,6 +98,17 @@ public class SqlUndoRecorder {
      */
     private static final Pattern SAFE_IDENTIFIER =
             Pattern.compile("^[A-Za-z_][A-Za-z0-9_$]*(\\.[A-Za-z_][A-Za-z0-9_$]*)?$");
+
+    /**
+     * {@code Connection.setNetworkTimeout} 要求的 Executor（JDBC 规范里用于连接中断场景）。
+     *
+     * <p>共享一个守护线程即可：它只是满足 API 要求，真正的超时由驱动 socket 层执行。
+     */
+    private static final Executor NETWORK_TIMEOUT_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "jdbc-network-timeout");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     /**
      * 取像 / 写入的单语句超时。
@@ -183,6 +196,11 @@ public class SqlUndoRecorder {
         SqlDialect dialect = SqlDialect.fromType(dbSource.getType());
 
         try (Connection connection = connectionManager.getConnection(dbSource)) {
+            // ⭐ JDBC 4.1：按连接放宽网络读超时。连接串里的 socketTimeout=60000 是给
+            //    30 秒查询链路调的兜底，而这条链路允许 120 秒 —— 不放宽的话，
+            //    一条 90 秒的慢写语句会在 60 秒被「Communications link failure」打断。
+            //    网络超时 = 语句超时 + 10 秒余量。
+            connection.setNetworkTimeout(NETWORK_TIMEOUT_EXECUTOR, (statementTimeoutSeconds + 10) * 1000);
             connection.setAutoCommit(false);
             try {
                 ParsedWrite parsed = parseWritable(sql);

@@ -122,6 +122,12 @@ public class QueryServiceImpl implements QueryService {
         } catch (BusinessException e) {
             // 交给熔断器判断"这次失败算不算基础设施问题"（它只认真实连接故障）
             circuitBreaker.recordFailure(dto.getDataSourceId(), e);
+            // ⭐ doExecuteWithGuard 会把 SQLException 包成「SQL执行失败：…」再抛上来，
+            //    所以超时也可能走这个 catch —— 这里同样要换成拆分提示（不进熔断计数，recordFailure 已处理）。
+            if (DbSourceCircuitBreaker.classifyFailure(e) == DbSourceCircuitBreaker.FailureClass.TIMEOUT) {
+                throw new BusinessException("查询执行超时（" + QUERY_TIMEOUT_SECONDS
+                        + " 秒）。查询可能太慢或数据量太大，请缩小查询范围或拆分后重试", e);
+            }
             throw e;
         } catch (Exception e) {
             // ⭐ 这一条是第六轮补的，它修的是一个"熔断器根本不知道"的盲区：
@@ -133,9 +139,16 @@ public class QueryServiceImpl implements QueryService {
             //   ① 熔断器**从来没被告知**这个数据源连不上 → 连续失败永远不计数 → 永远不打开；
             //   ② 用户每次拿到的是"系统异常"，而真实原因是"这个库连不上"。
             // 实测证据见 DbSourceCircuitBreakerIntegrationTest（毫秒级对比）。
-            boolean infrastructureFailure =
+            DbSourceCircuitBreaker.FailureClass failureClass =
                     circuitBreaker.recordFailureAndClassify(dto.getDataSourceId(), e);
-            if (infrastructureFailure) {
+            if (failureClass == DbSourceCircuitBreaker.FailureClass.TIMEOUT) {
+                // ⭐ 超时不是「连不上」：不进熔断计数，给用户一句「拆分/缩小范围」的提示。
+                //    注意这句话只属于读链路 —— 写语句的超时是另一套话术（结果未知，见 SqlReviewConsumer）。
+                throw new BusinessException(
+                        "查询执行超时（" + QUERY_TIMEOUT_SECONDS
+                                + " 秒）。查询可能太慢或数据量太大，请缩小查询范围或拆分后重试", e);
+            }
+            if (failureClass == DbSourceCircuitBreaker.FailureClass.INFRASTRUCTURE) {
                 throw new BusinessException(
                         "该数据源当前不可用（连接失败），请检查数据源配置或稍后重试", e);
             }

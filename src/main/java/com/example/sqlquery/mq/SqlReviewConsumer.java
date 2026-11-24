@@ -15,6 +15,7 @@ import com.example.sqlquery.entity.SqlReviewUndo;
 import com.example.sqlquery.service.DbSourceService;
 import com.example.sqlquery.service.SqlPermissionService;
 import com.example.sqlquery.infra.ConnectionManager;
+import com.example.sqlquery.infra.DbSourceCircuitBreaker;
 import com.example.sqlquery.sql.SqlType;
 import com.example.sqlquery.sql.SqlValidateUtil;
 import com.example.sqlquery.sql.WriteStatementShape;
@@ -263,11 +264,22 @@ public class SqlReviewConsumer {
             // 所以用户不需要去核对数据，直接重新提交即可。
             // 但这里仍然**不自动重试** —— 我们只证明了"这一条被回滚"，
             // 证明不了"重跑一次业务语义还对"（写语句不幂等）。
-            String why = executed
-                    ? "本次写语句已生效，但结果未能写回工单，请先核对数据："
-                    : DeadlockDetector.isDeadlock(e)
-                            ? "本语句因数据库死锁被回滚，未改动任何数据，可直接重新提交："
-                            : "本次未执行任何语句（已回滚）：";
+            String why;
+            if (executed) {
+                why = "本次写语句已生效，但结果未能写回工单，请先核对数据：";
+            } else if (DbSourceCircuitBreaker.classifyFailure(e) == DbSourceCircuitBreaker.FailureClass.TIMEOUT) {
+                // ⭐ 写语句超时是「结果未知」，绝不能复用读链路的「拆分重试」话术：
+                //    socket 读超时打断时，断点可能在 commit 已发送、ACK 未收到之间 ——
+                //    服务端可能已提交，也可能随断连回滚，客户端不知道是哪一种。
+                //    用户照着「已回滚」去重试，就是重复改一次数据。
+                metrics.recordDataSourceTimeout(SqlPlatformMetrics.LINK_REVIEW);
+                why = "本次写语句执行超时：是否已生效无法确定（可能已执行、也可能未执行），"
+                        + "请先核对数据，勿直接重新提交：";
+            } else if (DeadlockDetector.isDeadlock(e)) {
+                why = "本语句因数据库死锁被回滚，未改动任何数据，可直接重新提交：";
+            } else {
+                why = "本次未执行任何语句（已回滚）：";
+            }
             log.error("工单执行失败。reviewId={}, executed={}", reviewId, executed, e);
 
             if (!executed) {

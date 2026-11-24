@@ -9,6 +9,7 @@ import com.example.sqlquery.mapper.ExportTaskMapper;
 import com.example.sqlquery.metrics.SqlPlatformMetrics;
 import com.example.sqlquery.service.DbSourceService;
 import com.example.sqlquery.infra.ConnectionManager;
+import com.example.sqlquery.infra.DbSourceCircuitBreaker;
 import com.rabbitmq.client.Channel;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
@@ -27,6 +28,8 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 /**
  * 导出任务消费者。
@@ -71,6 +74,17 @@ public class ExportConsumer {
 
     /** UTF-8 BOM，写在 CSV 文件最开头，让 Excel 正确识别编码。 */
     private static final char UTF8_BOM = '\uFEFF';
+
+    /**
+     * {@code Connection.setNetworkTimeout} 要求的 Executor（JDBC 规范里用于连接中断场景）。
+     *
+     * <p>共享一个守护线程即可：它只是满足 API 要求，真正的超时由驱动 socket 层执行。
+     */
+    private static final Executor NETWORK_TIMEOUT_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "jdbc-network-timeout");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     /**
      * 单次导出最多写多少行。
@@ -401,7 +415,16 @@ public class ExportConsumer {
             }
 
             // 只取消息不取堆栈：error_message 是要展示给用户看的字段，堆栈在日志里已经有了
-            finish(taskId, ExportStatus.FAILED, null, null, e.getMessage());
+            String message;
+            if (DbSourceCircuitBreaker.classifyFailure(e) == DbSourceCircuitBreaker.FailureClass.TIMEOUT) {
+                // ⭐ 导出是读链路：超时提示「拆分/缩小范围」是对的（与写语句的「结果未知」话术不同）
+                metrics.recordDataSourceTimeout(SqlPlatformMetrics.LINK_EXPORT);
+                message = "导出查询执行超时（" + queryTimeoutSeconds
+                        + " 秒）。数据量可能过大，建议缩小时间范围或拆分后分批导出";
+            } else {
+                message = e.getMessage();
+            }
+            finish(taskId, ExportStatus.FAILED, null, null, message);
             metrics.recordTaskExecuted(SqlPlatformMetrics.LINK_EXPORT, "failed");
         }
     }
@@ -510,6 +533,11 @@ public class ExportConsumer {
              // setQueryTimeout / setMaxRows 根本没有位置放。
              Statement statement = connection.createStatement()) {
 
+            // ⭐ JDBC 4.1：按连接覆盖网络读超时。连接串里的 socketTimeout=60000 是给
+            //    30 秒查询链路调的兜底，而这条链路的预算是 300 秒 —— 不在这里放宽的话，
+            //    一条 90 秒的慢导出会在 60 秒被「Communications link failure」打断，
+            //    等不到它自己的 300 秒预算。网络超时 = 语句超时 + 30 秒余量。
+            connection.setNetworkTimeout(NETWORK_TIMEOUT_EXECUTOR, (queryTimeoutSeconds + 30) * 1000);
             statement.setQueryTimeout(queryTimeoutSeconds);
             // 多读一行，用来判断"是不是超了" —— 和查询链路判断截断是同一个技巧
             statement.setMaxRows(maxRows + 1);

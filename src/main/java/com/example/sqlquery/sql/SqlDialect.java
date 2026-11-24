@@ -263,8 +263,11 @@ public enum SqlDialect {
             // ⚠️ socketTimeout 不能省：MySQL 驱动默认 0 = 永不超时。
             //    业务库 TCP 可达但不再响应时，查询会永久阻塞 —— 而这个池子只有 5 条连接，
             //    占满之后整个数据源就废了（并发闸门也救不了：许可被挂住的线程带走了）。
-            //    60000 给得比 setQueryTimeout(30/300s) 宽松，正常慢查询不会误杀，
-            //    它兜的是"连接层面已经死了"那种情况。
+            //    60000 是给 30 秒查询链路的兜底（比 setQueryTimeout(30) 宽松，正常慢查询不误杀），
+            //    兜的是"连接层面已经死了"那种情况。
+            //    ⚠️ 但写语句（120 秒）和导出（300 秒）的预算都大于 60 秒 —— 那两条链路
+            //    在拿到连接后用 Connection.setNetworkTimeout 按各自预算放宽
+            //    （见 SqlUndoRecorder / ExportConsumer），不依赖这里的默认值。
             case MYSQL -> "?useSSL=false"
                     + "&serverTimezone=" + serverTimezone
                     + "&allowPublicKeyRetrieval=true"

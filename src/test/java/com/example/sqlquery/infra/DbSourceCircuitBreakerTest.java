@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import java.net.ConnectException;
 import java.sql.SQLTransientConnectionException;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -170,5 +171,46 @@ class DbSourceCircuitBreakerTest {
         Thread.sleep(1_200);
         assertTrue(breaker.allowRequest(DATA_SOURCE_ID),
                 "再下一个冷却周期必须放新的探针 —— 否则同样是永久卡死");
+    }
+
+    // ------------------------------------------------------------------
+    // 超时类 vs 连接类（「5 条慢查询熔断一个健康数据源」那条设计债）
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("⭐⭐ 语句超时（慢查询）绝不能计入熔断 —— 5 条慢查询不该熔断健康数据源")
+    void statementTimeoutMustNotOpenTheBreaker() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        DbSourceCircuitBreaker breaker =
+                new DbSourceCircuitBreaker(3, 60_000, new SqlPlatformMetrics(registry));
+
+        for (int i = 0; i < 5; i++) {
+            breaker.recordFailure(DATA_SOURCE_ID,
+                    new java.sql.SQLTimeoutException("Statement cancelled due to timeout or client request"));
+        }
+
+        assertTrue(breaker.allowRequest(DATA_SOURCE_ID), "慢查询不能熔断数据源");
+        assertEquals(5.0, registry.get("datasource.timeout").tag("scope", "query").counter().count(),
+                "超时必须单独计数，交给失败率告警");
+    }
+
+    @Test
+    @DisplayName("⭐⭐ socket 读超时（慢/半死）不算连不上；socket 建连超时（TCP 黑洞）才算")
+    void socketTimeoutIsClassifiedByPhase() {
+        DbSourceCircuitBreaker readTimeoutBreaker = breaker();
+        for (int i = 0; i < 5; i++) {
+            readTimeoutBreaker.recordFailure(DATA_SOURCE_ID,
+                    new java.net.SocketTimeoutException("Read timed out"));
+        }
+        assertTrue(readTimeoutBreaker.allowRequest(DATA_SOURCE_ID),
+                "读超时是「慢」的表现，不该熔断");
+
+        DbSourceCircuitBreaker connectTimeoutBreaker = breaker();
+        for (int i = 0; i < 3; i++) {
+            connectTimeoutBreaker.recordFailure(DATA_SOURCE_ID,
+                    new java.net.SocketTimeoutException("connect timed out"));
+        }
+        assertFalse(connectTimeoutBreaker.allowRequest(DATA_SOURCE_ID),
+                "建连超时说明连不上（TCP 黑洞），必须熔断");
     }
 }

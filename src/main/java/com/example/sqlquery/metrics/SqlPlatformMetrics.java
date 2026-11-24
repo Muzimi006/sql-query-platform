@@ -535,6 +535,18 @@ public class SqlPlatformMetrics {
         registry.counter(QUERY_REJECTED, TAG_REASON, reason).increment();
     }
 
+    /**
+     * 数据源访问「超时」的次数，按链路分标签（{@code query} / {@code export} / {@code review} / {@code batch}）。
+     *
+     * <p>它和熔断的职责分工：超时是「慢查询」与「链路半死」共有的表现，<b>不进熔断计数</b>
+     * （否则 5 条慢查询就能熔断一个健康的数据源），改由 alerts.yml 里的超时失败率规则告警。
+     */
+    public static final String DATASOURCE_TIMEOUT = "datasource.timeout";
+
+    public void recordDataSourceTimeout(String scope) {
+        registry.counter(DATASOURCE_TIMEOUT, TAG_SCOPE, scope).increment();
+    }
+
     /** 队列当前的消息条数，按队列名分标签。 */
     public static final String QUEUE_DEPTH = "mq.queue.depth";
 

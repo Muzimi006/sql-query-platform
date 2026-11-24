@@ -332,6 +332,27 @@ class SqlReviewConsumerTest {
     }
 
     @Test
+    @DisplayName("⭐⭐ 写语句超时：必须说「是否已生效无法确定」，绝不能说「已回滚」")
+    void timeoutMustSayResultUnknownNotRolledBack() throws Exception {
+        Mockito.when(reviewMapper.selectById(1L))
+                .thenReturn(ticket("update t_user set nickname = 'x' where id = 1"));
+        // socket 读超时打断时，断点可能在 commit 已发送、ACK 未收到之间 ——
+        // 客户端不知道服务端提交了没有。说「已回滚」会诱导用户重试 = 重复写。
+        // 真实形态：CommunicationsException（SQLException 子类）包着 SocketTimeoutException
+        Mockito.when(undoRecorder.executeWithUndo(ArgumentMatchers.any(), ArgumentMatchers.anyString()))
+                .thenThrow(new java.sql.SQLException("Communications link failure",
+                        new java.net.SocketTimeoutException("Read timed out")));
+
+        consumer.execute(1L);
+
+        String all = captureUpdate().getParamNameValuePairs().values().toString();
+        assertTrue(all.contains(ReviewStatus.FAILED));
+        assertTrue(all.contains("无法确定"), "实际：" + all);
+        assertFalse(all.contains("已回滚"), "超时绝不能承诺已回滚，实际：" + all);
+        Mockito.verify(metrics).recordDataSourceTimeout(SqlPlatformMetrics.LINK_REVIEW);
+    }
+
+    @Test
     @DisplayName("结果写不进数据库时才 nack（requeue=false）进死信队列")
     void persistenceFailureShouldGoToDlq() throws Exception {
         // 第一次 update 是认领（成功），第二次是回写（失败）

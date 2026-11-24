@@ -8,6 +8,7 @@ import com.example.sqlquery.entity.SqlReviewBatch;
 import com.example.sqlquery.entity.SqlReviewItem;
 import com.example.sqlquery.entity.SqlReviewItemUndo;
 import com.example.sqlquery.exception.BusinessException;
+import com.example.sqlquery.infra.DbSourceCircuitBreaker;
 import com.example.sqlquery.infra.DeadlockDetector;
 import com.example.sqlquery.mapper.SqlReviewBatchMapper;
 import com.example.sqlquery.mapper.SqlReviewItemMapper;
@@ -204,11 +205,20 @@ public class SqlReviewBatchConsumer {
                 log.info("批次子项执行成功。batchId={}, seq={}, affectedRows={}, undo={}",
                         batchId, item.getSeq(), result.affectedRows(), result.capture().status());
             } catch (Exception e) {
-                String why = executed
-                        ? "本条已生效，但结果未能写回，请先核对数据："
-                        : DeadlockDetector.isDeadlock(e)
-                                ? "本语句因数据库死锁被回滚，未改动任何数据："
-                                : "本轮未执行任何语句（已回滚）：";
+                String why;
+                if (executed) {
+                    why = "本条已生效，但结果未能写回，请先核对数据：";
+                } else if (DbSourceCircuitBreaker.classifyFailure(e) == DbSourceCircuitBreaker.FailureClass.TIMEOUT) {
+                    // ⭐ 与单条链路同一套「结果未知」话术（理由见 SqlReviewConsumer）：
+                    //    写语句超时不承诺「已回滚」，用户照着重试就是重复写。
+                    metrics.recordDataSourceTimeout(LINK_BATCH);
+                    why = "本条写语句执行超时：是否已生效无法确定（可能已执行、也可能未执行），"
+                            + "请先核对数据，勿直接重新提交：";
+                } else if (DeadlockDetector.isDeadlock(e)) {
+                    why = "本语句因数据库死锁被回滚，未改动任何数据：";
+                } else {
+                    why = "本轮未执行任何语句（已回滚）：";
+                }
                 log.error("批次子项执行失败。batchId={}, seq={}, executed={}",
                         batchId, item.getSeq(), executed, e);
 

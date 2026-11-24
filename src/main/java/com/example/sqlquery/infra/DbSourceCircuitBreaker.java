@@ -33,10 +33,13 @@ import java.util.concurrent.ConcurrentHashMap;
  * 这个数据源就被熔断了</b>，别人也用不了。这是一个非常荒谬但很容易踩到的坑。
  *
  * <table border="1">
- *   <caption>两类失败</caption>
+ *   <caption>三类失败（超时类是后拆出来的，见 {@link #classifyFailure}）</caption>
  *   <tr><th>类型</th><th>例子</th><th>算熔断失败吗</th><th>为什么</th></tr>
  *   <tr><td><b>连接类</b></td><td>连不上、建连超时、池子拿不到连接</td><td>✅ 算</td>
  *       <td>这是<b>数据源本身</b>的问题，重试没有意义，而且很慢</td></tr>
+ *   <tr><td><b>超时类</b></td><td>语句超时（{@code SQLTimeoutException}）、socket <b>读</b>超时</td><td>❌ 不算</td>
+ *       <td>「慢查询」和「链路半死」都是这个表现 —— 算进去的话，5 条慢查询就能熔断一个健康的数据源。
+ *           超时单独计数（{@code datasource.timeout}）并交给失败率告警，代价是半死链路发现得慢一点。</td></tr>
  *   <tr><td><b>业务类</b></td><td>Unknown column、语法错误、权限不足</td><td>❌ 不算</td>
  *       <td>这是<b>这一次请求</b>的问题。算进去会让"别人写错 SQL"影响到所有用户</td></tr>
  * </table>
@@ -163,38 +166,46 @@ public class DbSourceCircuitBreaker {
     }
 
     /**
-     * 记录失败，**并告诉调用方这算不算基础设施失败**。
+     * 记录失败，**并把失败类别告诉调用方**（由调用方决定给用户哪句话）。
      *
      * <p>为什么需要它（第六轮补）：{@code QueryServiceImpl} 的 catch 以前只接 {@code BusinessException}，
      * 而**连接池创建失败**（Hikari 的 {@code PoolInitializationException}）是个 {@code RuntimeException} ——
      * 它会直接穿到全局兜底，于是熔断器**完全不知道这个数据源连不上**：
      * 每次请求都要重新等满建连超时，熔断永远不打开。
      *
-     * <p>调用方拿到 {@code true} 之后可以做两件事：记一次失败（本方法已经做了）、
-     * 并且给用户一句**说得通的话**（而不是"系统异常"）。
+     * <p>返回 {@link FailureClass} 而不是 boolean，是因为超时类是第三种语义（不是基础设施、
+     * 但也不是普通业务失败），调用方要据此换一句用户提示（见 {@code QueryServiceImpl}）。
      *
-     * @return 这次失败是否属于"数据源本身的问题"
+     * @return 这次失败属于哪一类
      */
-    public boolean recordFailureAndClassify(Long dataSourceId, Throwable error) {
-        boolean infrastructure = isInfrastructureFailure(error);
-        // ⚠️ 即使不是基础设施失败，也要交给 recordFailure —— 因为**半开探针失败必须重新计时**。
+    public FailureClass recordFailureAndClassify(Long dataSourceId, Throwable error) {
+        FailureClass failureClass = classifyFailure(error);
+        // ⚠️ 无论哪一类，都要交给 recordFailure —— 因为**半开探针失败必须重新计时**。
         //    以前这里直接 return，于是"探针撞上业务失败"这条路径既不计数也不改状态，
         //    熔断器就永久停在 HALF_OPEN（见难题 #11）。
-        recordFailure(dataSourceId, error);
-        return infrastructure;
+        recordFailure(dataSourceId, error, failureClass);
+        return failureClass;
     }
 
     /**
      * 这一次打失败了。<b>只有"连接类"失败才计入熔断</b> —— 见类注释里那张表。
      */
     public void recordFailure(Long dataSourceId, Throwable error) {
-        boolean infrastructure = isInfrastructureFailure(error);
+        recordFailure(dataSourceId, error, classifyFailure(error));
+    }
+
+    private void recordFailure(Long dataSourceId, Throwable error, FailureClass failureClass) {
+        if (failureClass == FailureClass.TIMEOUT) {
+            // ⭐ 超时不进熔断计数，但要单独留痕 —— 它是「慢」与「半死」共有的表现，
+            //    靠 datasource.timeout 的失败率告警发现（见 alerts.yml）。
+            metrics.recordDataSourceTimeout("query");
+        }
 
         Breaker breaker = breakers.get(dataSourceId);
         if (breaker == null) {
-            // 没熔断过的数据源遇到业务失败：什么都不用做 —— 连表项都不建
+            // 没熔断过的数据源遇到非连接类失败：什么都不用做 —— 连表项都不建
             // （否则一本正经地给每个写错 SQL 的用户留一条空记录）
-            if (!infrastructure) {
+            if (failureClass != FailureClass.INFRASTRUCTURE) {
                 return;
             }
             breaker = breakers.computeIfAbsent(dataSourceId, k -> new Breaker());
@@ -203,23 +214,21 @@ public class DbSourceCircuitBreaker {
         synchronized (breaker) {
             if (breaker.state == State.HALF_OPEN) {
                 // ⭐ 探测失败 → 重新熔断，重新开始计时。
-                //    **故意不看是不是基础设施失败**：半开只放了这一个探针，它没成功就不能恢复流量；
-                //    而"探针是业务失败"也说明不了链路整体健康（可能恰好这次 SQL 写错）。
-                //    代价只是多等一个冷却周期 —— 但换来的是**绝不会永久卡在半开**。
+                //    **故意不看失败类别**：半开只放了这一个探针，它没成功就不能恢复流量；
+                //    而"探针是业务失败/超时"也说明不了链路整体健康。代价只是多等一个冷却周期。
                 breaker.state = State.OPEN;
                 breaker.openedAt = System.currentTimeMillis();
                 log.warn("数据源探测失败（判定={}），重新熔断 {} 秒。dataSourceId={}",
-                        infrastructure ? "基础设施" : "业务", openMillis / 1000, dataSourceId);
+                        failureClass, openMillis / 1000, dataSourceId);
                 return;
             }
 
             // 走到这里，状态只可能是 CLOSED 或 OPEN（半开已经在上面处理并 return 了）——
             // **不会因为这次调用变成半开**：半开的唯一入口是 allowRequest() 里「OPEN 冷却到期」那一句。
             //
-            // 业务失败不计入连续失败，否则一个人写错 5 次 SQL 就能把整个数据源对所有人熔断
-            // （见类注释那张表）。OPEN 状态下收到迟到失败也同样直接忽略：它回到 OPEN 与否
-            // 只由冷却时间决定，不该被历史请求的结局左右。
-            if (!infrastructure) {
+            // 非连接类失败不计入连续失败，否则一个人写错 5 次 SQL（或跑 5 条慢查询）
+            // 就能把整个数据源对所有人熔断（见类注释那张表）。
+            if (failureClass != FailureClass.INFRASTRUCTURE) {
                 return;
             }
 
@@ -234,35 +243,56 @@ public class DbSourceCircuitBreaker {
         }
     }
 
+    /** 失败的三种语义。 */
+    public enum FailureClass {
+        /** 连不上类：建连被拒 / DNS 失败 / 池子拿不到连接 / 建连超时 —— 计入熔断。 */
+        INFRASTRUCTURE,
+        /** 超时类：语句超时、socket <b>读</b>超时 —— 「慢」与「半死」共有的表现，不进熔断。 */
+        TIMEOUT,
+        /** 业务类：用户 SQL 写错等，与数据源健康无关。 */
+        BUSINESS
+    }
+
     /**
-     * 判断这是不是"数据源本身有问题"。
+     * 给一次失败归类。
      *
      * <p>沿着 {@code cause} 链一路找，因为异常经常被包好几层
      * （{@code BusinessException} → {@code SQLException} → {@code ConnectException}）。
      *
      * <p><b>刻意不把 {@code SQLException} 本身算进来</b>：它是所有数据库错误的父类，
-     * 把父类算进来等于"所有 SQL 错误都熔断"，那正是上面说的那个荒谬后果。
-     * 只认真列举出来的几种。
+     * 把父类算进来等于"所有 SQL 错误都熔断"。只认真列举出来的几种。
+     *
+     * <p>⭐ {@code SocketTimeoutException} 是唯一一个<b>双义</b>的：message 为
+     * {@code "connect timed out"} 时发生在建连阶段（TCP 黑洞，算连不上）；
+     * {@code "Read timed out"} 时发生在读阶段（慢查询或半死，算超时）。
+     * 这条区分正是「5 条慢查询熔断一个健康数据源」那条设计债的修法。
      */
-    private boolean isInfrastructureFailure(Throwable error) {
+    public static FailureClass classifyFailure(Throwable error) {
         Throwable current = error;
         int depth = 0;
         while (current != null && depth++ < 10) {   // 防御异常链成环
+            if (current instanceof SQLTimeoutException) {
+                // 语句超时：setQueryTimeout 到点、驱动取消 —— 永远不是"连不上"
+                return FailureClass.TIMEOUT;
+            }
+            if (current instanceof java.net.SocketTimeoutException) {
+                String message = current.getMessage();
+                return message != null && message.contains("Read timed out")
+                        ? FailureClass.TIMEOUT : FailureClass.INFRASTRUCTURE;
+            }
             if (current instanceof SQLTransientConnectionException
-                    || current instanceof SQLTimeoutException
                     || current instanceof ConnectException
-                    || current instanceof java.net.SocketTimeoutException
                     || current instanceof java.net.UnknownHostException) {
-                return true;
+                return FailureClass.INFRASTRUCTURE;
             }
             String className = current.getClass().getName();
             // HikariCP 在池子初始化失败时抛的是自己的异常，不在 java.sql 体系里
             if (className.startsWith("com.zaxxer.hikari.pool.")) {
-                return true;
+                return FailureClass.INFRASTRUCTURE;
             }
             current = current.getCause();
         }
-        return false;
+        return FailureClass.BUSINESS;
     }
 
     private String brief(Throwable error) {

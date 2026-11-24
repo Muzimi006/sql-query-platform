@@ -3,9 +3,9 @@
 # ⚠️ 先说清这份文件**能做什么、不能做什么**：
 #   ✅ 它把「哪些指标该告警、阈值多少、为什么是这个阈值」写成了**可执行的文件**；
 #   ✅ 第八轮已在 Docker 里加载进**真实 Prometheus** 验证过：
-#      `promtool check rules` → SUCCESS: 15 rules found；
+#      `promtool check rules` → SUCCESS: 15 rules found（当时）；新增的第 16 条（DataSourceTimeoutSpike）尚未重跑 promtool 校验。
 #      其中 **2 条真的 firing 过**（RedisDegraded、RedisSubscriberDown），含 pending→firing→恢复的时间线；
-#   ⚠️ 但 15 条里**只有这 2 条**验证过会响，其余 13 条只做到「语法通过 + 指标名核对」；
+#   ⚠️ 但 16 条里**只有这 2 条**验证过会响，其余 14 条只做到「语法通过 + 指标名核对」；
 #   ❌ **没有接 Alertmanager** —— 告警路由与通知链路**完全没有验证**。
 #
 # ⚠️ 另一个必须知道的机制：**Micrometer 的 Counter 是首次自增才注册**，
@@ -207,4 +207,18 @@ groups:
           description: |
             重试把消费者线程按在 sleep 上（prefetch=1 + 单消费者 = 这个队列停摆），
             表现得像「消息处理变慢了」而不是任何一条报错。【实测】它长期为 0 才是正常的。
+
+      - alert: DataSourceTimeoutSpike
+        expr: sum by (scope) (rate(datasource_timeout_total[5m])) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "数据源访问超时在涨（scope={{ $labels.scope }}）"
+          description: |
+            ⚠️ 超时是「慢查询」与「链路半死」共有的表现，所以**刻意不进熔断计数**
+            （否则 5 条慢查询就能熔断一个健康的数据源）—— 这条规则就是那个取舍的兜底：
+            半死链路的发现速度从「5 次失败」变成「失败率告警」，慢一点、但不会误熔。
+            【推断】0.02/秒（≈1.2 次/分钟）持续 5 分钟是「明显不正常」的量级，接上后按实际基线调。
+            排查顺序：先看 scope 分链路（query/export/review/batch），再决定是拆查询还是查链路。
 

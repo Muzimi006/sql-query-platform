@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
+import java.sql.SQLTimeoutException;
 import java.sql.SQLTransientConnectionException;
 import java.util.Set;
 
@@ -130,6 +131,25 @@ class QueryServiceImplTest {
 
         assertFalse(circuitBreaker.allowRequest(DATA_SOURCE_ID),
                 "连续 3 次连接类失败之后必须熔断，否则「不让一个坏掉的库拖垮平台」就是空话");
+    }
+
+    @Test
+    @DisplayName("⭐⭐ 查询超时不是「连不上」：给拆分提示、绝不熔断数据源")
+    void queryTimeoutMustNotMeltTheBreaker() throws Exception {
+        java.sql.Connection connection = Mockito.mock(java.sql.Connection.class);
+        Mockito.when(connectionManager.getConnection(ArgumentMatchers.any())).thenReturn(connection);
+        Mockito.when(connection.createStatement())
+                .thenThrow(new SQLTimeoutException("Statement cancelled due to timeout or client request"));
+
+        for (int i = 0; i < 5; i++) {
+            BusinessException thrown = assertThrows(BusinessException.class,
+                    () -> service.execute(USER_ID, dto()));
+            assertTrue(thrown.getMessage().contains("查询执行超时"),
+                    "超时提示必须引导拆分/缩小范围，实际：" + thrown.getMessage());
+        }
+
+        assertTrue(circuitBreaker.allowRequest(DATA_SOURCE_ID),
+                "5 条慢查询绝不能熔断一个健康的数据源");
     }
 
     @Test
