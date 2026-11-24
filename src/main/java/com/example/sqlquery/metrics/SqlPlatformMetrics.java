@@ -547,6 +547,18 @@ public class SqlPlatformMetrics {
         registry.counter(DATASOURCE_TIMEOUT, TAG_SCOPE, scope).increment();
     }
 
+    /**
+     * 「延迟双删」的第二次删除执行了多少次。
+     *
+     * <p>补的是「先更库后删缓存」的旧值回填窗口：第一次删除后 1 秒再删一次（见 DbSourceCacheInvalidator）。
+     * 更新配置是低频路径，这个计数器只在变更后短暂出现；若一次变更后它长期为 0，说明双删链路断了。
+     */
+    public static final String CACHE_DELAYED_DELETE = "datasource.cache.delayed-delete";
+
+    public void recordCacheDelayedDelete() {
+        registry.counter(CACHE_DELAYED_DELETE).increment();
+    }
+
     /** 队列当前的消息条数，按队列名分标签。 */
     public static final String QUEUE_DEPTH = "mq.queue.depth";
 
